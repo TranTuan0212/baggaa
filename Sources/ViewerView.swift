@@ -58,13 +58,23 @@ struct ViewerView: View {
             }
         }
         .fullScreenCover(isPresented: $showFullscreen) {
-            ZStack(alignment: .topTrailing) {
+            ZStack(alignment: .top) {
                 Color.black.ignoresSafeArea()
                 if let track = store.remoteVideoTrack {
                     SwiftUIVideoView(track, layoutMode: fullscreenFill ? .fill : .fit, renderMode: .auto)
                         .ignoresSafeArea()
                 }
                 HStack(spacing: 8) {
+                    if let tel = store.activePublisherTelemetry, tel.hasData {
+                        Text(tel.compactLabel)
+                            .font(.system(size: 11.5, weight: .bold).monospacedDigit())
+                            .foregroundColor(tel.isDanger ? LVTheme.danger : (tel.isWarn ? LVTheme.warn : LVTheme.success))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.black.opacity(0.75))
+                            .cornerRadius(9)
+                    }
+                    Spacer()
                     Button(fullscreenFill ? "⛶ Vừa khung" : "⛶ Tràn viền") {
                         fullscreenFill.toggle()
                     }
@@ -171,6 +181,15 @@ struct ViewerView: View {
                             .background(Color(hex: 0xBF2C3E, alpha: 0.88))
                             .cornerRadius(7)
                         Spacer()
+                        if let tel = store.activePublisherTelemetry, tel.hasData {
+                            Text(tel.compactLabel)
+                                .font(.system(size: 10.5, weight: .bold).monospacedDigit())
+                                .foregroundColor(tel.isDanger ? LVTheme.danger : (tel.isWarn ? LVTheme.warn : LVTheme.success))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.black.opacity(0.78))
+                                .cornerRadius(7)
+                        }
                     }
                     Spacer()
                     HStack {
@@ -305,6 +324,12 @@ struct ViewerView: View {
                                 .font(.system(size: 11))
                                 .foregroundColor(LVTheme.textSecondary)
                                 .lineLimit(1)
+                            if acc.online, let tel = store.telemetryByPublisher[acc.username] ?? acc.activeSession?.telemetry, tel.hasData {
+                                Text(tel.compactLabel)
+                                    .font(.system(size: 11, weight: .bold).monospacedDigit())
+                                    .foregroundColor(tel.isDanger ? LVTheme.danger : (tel.isWarn ? LVTheme.warn : LVTheme.success))
+                                    .lineLimit(1)
+                            }
                         }
                         Spacer()
                         Button(acc.online ? (store.activePublisher == acc.username && store.running ? "● Xem" : "▶ Xem") : (store.adminWantedPublisher == acc.username ? "⏳ Chờ" : "▶ Chờ")) {

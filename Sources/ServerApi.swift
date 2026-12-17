@@ -50,11 +50,51 @@ struct ViewerJoinResponse: Decodable {
     let serverTime: Double?
 }
 
+struct PublisherTelemetry: Decodable, Equatable {
+    let batteryPercent: Int?
+    let batteryTempC: Double?
+    let charging: Bool?
+    let thermalLabel: String?
+
+    var hasData: Bool {
+        (batteryPercent != nil && (0...100).contains(batteryPercent!))
+            || ((batteryTempC ?? 0) > 0)
+            || (!(thermalLabel ?? "").isEmpty)
+    }
+
+    var compactLabel: String {
+        var parts: [String] = []
+        if let pct = batteryPercent, (0...100).contains(pct) {
+            parts.append("\(charging == true ? "⚡" : "🔋") \(pct)%")
+        }
+        if let temp = batteryTempC, temp > 0 {
+            parts.append(String(format: "🌡 %.1f°C", temp))
+        } else if let lbl = thermalLabel, !lbl.isEmpty {
+            parts.append("🌡 \(lbl)")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    var isDanger: Bool {
+        (batteryPercent ?? 100) <= 15 || (batteryTempC ?? 0) >= 44.0
+    }
+
+    var isWarn: Bool {
+        !isDanger && (
+            (batteryPercent ?? 100) <= 25
+                || (batteryTempC ?? 0) >= 38.5
+                || (thermalLabel ?? "").localizedCaseInsensitiveContains("nóng")
+                || (thermalLabel ?? "").localizedCaseInsensitiveContains("nhiệt")
+        )
+    }
+}
+
 struct LiveSessionItem: Decodable, Identifiable {
     let publisher: String
     let sessionId: String
     let deviceId: String?
     let deviceName: String?
+    let telemetry: PublisherTelemetry?
     var id: String { publisher }
 }
 
@@ -66,6 +106,7 @@ struct AdminActiveSession: Decodable {
     let sessionId: String?
     let deviceId: String?
     let deviceName: String?
+    let telemetry: PublisherTelemetry?
 }
 
 struct AdminAccountItem: Decodable, Identifiable {

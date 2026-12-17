@@ -28,7 +28,13 @@ final class SessionStore: ObservableObject {
     @Published var activePublisher = ""
     @Published var adminWantedPublisher = ""
     @Published var adminAccounts: [AdminAccountItem] = []
+    @Published var telemetryByPublisher: [String: PublisherTelemetry] = [:]
     @Published var remoteVideoTrack: VideoTrack?
+
+    var activePublisherTelemetry: PublisherTelemetry? {
+        guard !activePublisher.isEmpty else { return nil }
+        return telemetryByPublisher[activePublisher]
+    }
     @Published var brightnessLevel: Double = 0
     @Published var filterLevel: Double = 45
 
@@ -191,6 +197,7 @@ final class SessionStore: ObservableObject {
         publisherSessionId = ""
         activePublisher = ""
         adminWantedPublisher = ""
+        telemetryByPublisher.removeAll()
         remoteVideoTrack = nil
         running = false
         standbyPaused = false
@@ -421,8 +428,12 @@ final class SessionStore: ObservableObject {
         do {
             let sessions = try await ServerApi.listSessions(token: token)
             guard let first = sessions.first else {
+                if !activePublisher.isEmpty { telemetryByPublisher.removeValue(forKey: activePublisher) }
                 statusText = "Đang chờ kênh phát trực tuyến…"
                 return
+            }
+            if let tel = first.telemetry, tel.hasData {
+                telemetryByPublisher[first.publisher] = tel
             }
             await connectViewer(publisher: first.publisher, isAdmin: false)
         } catch let err as ServerAPIError {
@@ -447,6 +458,13 @@ final class SessionStore: ObservableObject {
                     return a.username.localizedCaseInsensitiveCompare(b.username) == .orderedAscending
                 }
             adminAccounts = sorted
+            for acc in sorted {
+                if acc.online, let tel = acc.activeSession?.telemetry, tel.hasData {
+                    telemetryByPublisher[acc.username] = tel
+                } else if !acc.online {
+                    telemetryByPublisher.removeValue(forKey: acc.username)
+                }
+            }
             if !adminWantedPublisher.isEmpty,
                let wanted = sorted.first(where: { $0.username == adminWantedPublisher && $0.online }),
                (!running || activePublisher != wanted.username) {
@@ -594,6 +612,14 @@ final class SessionStore: ObservableObject {
                                     await self.refreshAdminAccounts()
                                 } else if event == "sessions_updated" && self.role == "viewer" && !self.running {
                                     await self.autoConnectViewer()
+                                }
+                            case "telemetry_updated":
+                                if let pub = payload["publisher"] as? String, !pub.isEmpty,
+                                   let telObj = payload["telemetry"],
+                                   let telBytes = try? JSONSerialization.data(withJSONObject: telObj),
+                                   let parsed = try? JSONDecoder().decode(PublisherTelemetry.self, from: telBytes),
+                                   parsed.hasData {
+                                    self.telemetryByPublisher[pub] = parsed
                                 }
                             default:
                                 break
