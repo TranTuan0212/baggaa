@@ -22,9 +22,7 @@ struct LiveViewApp: App {
                 await store.restoreSessionOnline()
             }
             .onChange(of: scenePhase) { phase in
-                if phase == .active {
-                    Task { await store.verifyOnlineOnForeground() }
-                }
+                store.handleScenePhaseChange(phase)
             }
         }
     }

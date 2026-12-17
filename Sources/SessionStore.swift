@@ -16,8 +16,6 @@ final class SessionStore: ObservableObject {
     @Published var running = false
     @Published var standbyPaused = false
     @Published var speakerMuted = false
-    @Published var deviceKeyRequired = false
-    @Published var deviceKey = ""
 
     @Published var batteryPercent: Int = -1
     @Published var thermalLabel: String = "Mát"
@@ -25,6 +23,7 @@ final class SessionStore: ObservableObject {
     @Published var cameraPosition: AVCaptureDevice.Position = .back
     @Published var usingExternalCamera = false
     @Published var showDimOverlay = false
+    private var savedScreenBrightness: CGFloat?
 
     @Published var activePublisher = ""
     @Published var adminWantedPublisher = ""
@@ -195,22 +194,58 @@ final class SessionStore: ObservableObject {
         remoteVideoTrack = nil
         running = false
         standbyPaused = false
+        disableDimScreen()
         isAuthenticated = false
         if !message.isEmpty { loginError = message }
     }
 
     // MARK: - Publisher (Bản Thu iOS)
 
+    func enableDimScreen() {
+        if savedScreenBrightness == nil {
+            savedScreenBrightness = UIScreen.main.brightness
+        }
+        UIScreen.main.brightness = 0.01
+        showDimOverlay = true
+    }
+
+    func disableDimScreen() {
+        showDimOverlay = false
+        if let prev = savedScreenBrightness {
+            UIScreen.main.brightness = prev
+            savedScreenBrightness = nil
+        }
+    }
+
+    func handleScenePhaseChange(_ phase: ScenePhase) {
+        switch phase {
+        case .active:
+            if showDimOverlay {
+                UIScreen.main.brightness = 0.01
+            }
+            Task { await verifyOnlineOnForeground() }
+        case .background:
+            // Khoi phuc do sang he thong khi thoat ra man hinh chinh, NHUNG giu nguyen phien phat/thu am chay nen!
+            if let prev = savedScreenBrightness {
+                UIScreen.main.brightness = prev
+            }
+            if running {
+                configureAudioSession(isPublisher: role == "publisher")
+            }
+        default:
+            break
+        }
+    }
+
     func startPublisher() async {
         await stopActiveSession(releaseOnServer: true)
         guard !token.isEmpty else { return }
         statusText = "Đang khởi tạo kênh phát…"
-        deviceKeyRequired = false
         handledCommandIds.removeAll()
         UIApplication.shared.isIdleTimerDisabled = true
 
         do {
-            let claim = try await ServerApi.claimPublisher(token: token, deviceKey: deviceKey)
+            let claim = try await ServerApi.claimPublisher(token: token, deviceKey: "")
             publisherSessionId = claim.sessionId
             configureAudioSession(isPublisher: true)
 
@@ -224,7 +259,7 @@ final class SessionStore: ObservableObject {
                     autoGainControl: true
                 ),
                 defaultVideoPublishOptions: VideoPublishOptions(
-                    encoding: VideoEncoding(maxBitrate: 650_000, maxFps: 18),
+                    encoding: VideoEncoding(maxBitrate: 420_000, maxFps: 15),
                     simulcast: false,
                     preferredCodec: .h264
                 ),
@@ -237,7 +272,7 @@ final class SessionStore: ObservableObject {
                 enabled: true,
                 captureOptions: makeCameraOptions(),
                 publishOptions: VideoPublishOptions(
-                    encoding: VideoEncoding(maxBitrate: 650_000, maxFps: 18),
+                    encoding: VideoEncoding(maxBitrate: 420_000, maxFps: 15),
                     simulcast: false,
                     preferredCodec: .h264
                 )
@@ -263,9 +298,6 @@ final class SessionStore: ObservableObject {
                 forceLogout(message: ServerApi.friendlyError(err.code))
                 return
             }
-            if err.code.contains("DEVICE_KEY_REQUIRED") {
-                deviceKeyRequired = true
-            }
             running = false
             statusText = "Không thể phát: \(ServerApi.friendlyError(err.code))"
         } catch {
@@ -282,7 +314,7 @@ final class SessionStore: ObservableObject {
                 enabled: true,
                 captureOptions: makeCameraOptions(),
                 publishOptions: VideoPublishOptions(
-                    encoding: VideoEncoding(maxBitrate: 650_000, maxFps: 18),
+                    encoding: VideoEncoding(maxBitrate: 420_000, maxFps: 15),
                     simulcast: false,
                     preferredCodec: .h264
                 )
@@ -293,7 +325,7 @@ final class SessionStore: ObservableObject {
     private func makeCameraOptions() -> CameraCaptureOptions {
         let isHot = ProcessInfo.processInfo.thermalState == .serious || ProcessInfo.processInfo.thermalState == .critical
         let dims = isHot ? Dimensions(width: 320, height: 240) : Dimensions(width: 640, height: 480)
-        let fps = isHot ? 10 : 18
+        let fps = isHot ? 8 : 15
 
         // Tu dong uu tien camera USB-C ngoai tren iPadOS 17+ neu co cam.
         if #available(iOS 17.0, *) {
@@ -323,7 +355,7 @@ final class SessionStore: ObservableObject {
                         enabled: true,
                         captureOptions: makeCameraOptions(),
                         publishOptions: VideoPublishOptions(
-                            encoding: VideoEncoding(maxBitrate: 650_000, maxFps: 18),
+                            encoding: VideoEncoding(maxBitrate: 420_000, maxFps: 15),
                             simulcast: false,
                             preferredCodec: .h264
                         )
@@ -418,12 +450,11 @@ final class SessionStore: ObservableObject {
         guard !token.isEmpty else { return }
         activePublisher = publisher
         if isAdmin { adminWantedPublisher = publisher }
-        deviceKeyRequired = false
         statusText = "Đang kết nối tới \(publisher)…"
         UIApplication.shared.isIdleTimerDisabled = true
 
         do {
-            let join = try await ServerApi.joinViewer(token: token, publisher: publisher, deviceKey: isAdmin ? "" : deviceKey)
+            let join = try await ServerApi.joinViewer(token: token, publisher: publisher, deviceKey: "")
             configureAudioSession(isPublisher: false)
             let liveRoom = Room(delegate: self)
             room = liveRoom
@@ -436,9 +467,6 @@ final class SessionStore: ObservableObject {
             if ServerApi.isTerminalAuthCode(err.code) {
                 forceLogout(message: ServerApi.friendlyError(err.code))
                 return
-            }
-            if !isAdmin && err.code.contains("DEVICE_KEY_REQUIRED") {
-                deviceKeyRequired = true
             }
             running = false
             statusText = "Chưa kết nối: \(ServerApi.friendlyError(err.code))"
@@ -471,8 +499,13 @@ final class SessionStore: ObservableObject {
         Task {
             do {
                 try await ServerApi.sendControl(token: token, publisher: target, type: type, isAdmin: isAdmin, details: details)
-                if type == "R1" { statusText = "Đã gửi Tín hiệu 1 tới \(target)" }
-                else if type == "R2" { statusText = "Đã gửi Tín hiệu 2 tới \(target)" }
+                switch type {
+                case "R1": statusText = "Đã gửi R1 (1 nhịp) tới \(target)"
+                case "R2": statusText = "Đã gửi R2 (2 nhịp) tới \(target)"
+                case "R3": statusText = "Đã gửi R3 (3 nhịp) tới \(target)"
+                case "R4": statusText = "Đã gửi R4 (4 nhịp) tới \(target)"
+                default: break
+                }
             } catch let err as ServerAPIError {
                 if ServerApi.isTerminalAuthCode(err.code) {
                     forceLogout(message: ServerApi.friendlyError(err.code))
@@ -623,6 +656,18 @@ final class SessionStore: ObservableObject {
         }
     }
 
+    private func triggerVibrationPulses(count: Int) {
+        let clamped = max(1, min(4, count))
+        Task {
+            for idx in 0..<clamped {
+                AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+                if idx + 1 < clamped {
+                    try? await Task.sleep(nanoseconds: 260_000_000)
+                }
+            }
+        }
+    }
+
     private func handleIncomingPublisherCommand(_ data: Data) {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let cmdId = obj["commandId"] as? String, !cmdId.isEmpty,
@@ -632,15 +677,17 @@ final class SessionStore: ObservableObject {
 
         switch type {
         case "R1":
-            AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
-            statusText = "Đã nhận Tín hiệu 1"
+            triggerVibrationPulses(count: 1)
+            statusText = "Đã nhận R1 (1 nhịp)"
         case "R2":
-            AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
-            Task {
-                try? await Task.sleep(nanoseconds: 280_000_000)
-                AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
-            }
-            statusText = "Đã nhận Tín hiệu 2"
+            triggerVibrationPulses(count: 2)
+            statusText = "Đã nhận R2 (2 nhịp)"
+        case "R3":
+            triggerVibrationPulses(count: 3)
+            statusText = "Đã nhận R3 (3 nhịp)"
+        case "R4":
+            triggerVibrationPulses(count: 4)
+            statusText = "Đã nhận R4 (4 nhịp)"
         case "SET_BRIGHTNESS":
             let level = (obj["brightness"] as? Int) ?? 0
             applyCameraExposureBias(level)

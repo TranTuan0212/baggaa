@@ -56,7 +56,7 @@ struct PublisherView: View {
                             metricChip(label: "Âm thanh", value: store.running ? "Đang bật" : "Chờ bật", tint: LVTheme.primary)
                         }
 
-                        Text("Chế độ mát máy: tự nghỉ camera sau 8s khi 0 người xem và bật lại tức thì khi có người vào. Có thể bật màn hình tối tiết kiệm pin.")
+                        Text("Chế độ mát máy & chạy nền: tự nghỉ camera sau 8s khi 0 người xem và bật lại tức thì khi có người vào. Bấm Màn hình tối để hạ độ sáng 1% hoặc thoát ra màn hình chính (vẫn giữ âm thanh chạy nền).")
                             .font(.system(size: 12))
                             .foregroundColor(LVTheme.textSecondary)
                     }
@@ -64,30 +64,6 @@ struct PublisherView: View {
                     .background(LVTheme.cardBg)
                     .cornerRadius(14)
                     .overlay(RoundedRectangle(cornerRadius: 14).stroke(LVTheme.cardStroke, lineWidth: 1))
-
-                    if store.deviceKeyRequired {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("MÃ BẢO VỆ KÊNH PHÁT")
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundColor(LVTheme.warn)
-                            SecureField("Nhập mã do quản trị viên cấp", text: $store.deviceKey)
-                                .padding(12)
-                                .background(LVTheme.panelBg)
-                                .foregroundColor(LVTheme.textPrimary)
-                                .cornerRadius(10)
-                            Button("Xác nhận mã & Phát lại") {
-                                Task { await store.startPublisher() }
-                            }
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .background(LVTheme.primaryGradient)
-                            .foregroundColor(.white)
-                            .cornerRadius(10)
-                        }
-                        .padding(14)
-                        .background(LVTheme.cardBg)
-                        .cornerRadius(14)
-                        .overlay(RoundedRectangle(cornerRadius: 14).stroke(LVTheme.warn.opacity(0.5), lineWidth: 1))
-                    }
 
                     // Actions card
                     VStack(alignment: .leading, spacing: 10) {
@@ -97,7 +73,7 @@ struct PublisherView: View {
                             .tracking(0.8)
 
                         Button {
-                            store.showDimOverlay = true
+                            store.enableDimScreen()
                         } label: {
                             Label("Màn hình tối (Tiết kiệm pin & mát máy)", systemImage: "moon.fill")
                                 .font(.system(size: 14, weight: .bold))
@@ -155,18 +131,25 @@ struct PublisherView: View {
                     .ignoresSafeArea()
                     .overlay(
                         VStack(spacing: 8) {
-                            Text("LiveView đang phát ở chế độ tiết kiệm pin")
+                            Text("LiveView đang phát trực tiếp ở chế độ tiết kiệm pin")
                                 .font(.system(size: 13, weight: .medium))
                                 .foregroundColor(Color(white: 0.25))
-                            Text("Chạm đúp vào màn hình để mở lại")
+                                .multilineTextAlignment(.center)
+                            Text("Chạm đúp vào màn hình để mở lại\nhoặc bấm nút nguồn / thoát về màn hình chính")
                                 .font(.system(size: 12))
                                 .foregroundColor(Color(white: 0.20))
+                                .multilineTextAlignment(.center)
                         }
+                        .padding(24)
                     )
                     .onTapGesture(count: 2) {
-                        store.showDimOverlay = false
+                        store.disableDimScreen()
                     }
+                    .statusBar(hidden: true)
             }
+        }
+        .onDisappear {
+            store.disableDimScreen()
         }
         .sheet(isPresented: $showSettings) {
             SettingsSheetView()
