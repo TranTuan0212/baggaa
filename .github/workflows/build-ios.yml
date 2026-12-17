@@ -1,0 +1,46 @@
+name: Build LiveView iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build-ipa:
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned Release app
+        run: |
+          xcodebuild \
+            -project LiveView.xcodeproj \
+            -scheme LiveView \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            clean build
+
+      - name: Package LiveView-iOS.ipa
+        run: |
+          mkdir -p dist/Payload
+          cp -R build/Build/Products/Release-iphoneos/LiveView.app dist/Payload/
+          cd dist
+          zip -r -9 ../LiveView-iOS.ipa Payload
+          ls -lh ../LiveView-iOS.ipa
+
+      - name: Upload LiveView-iOS.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LiveView-iOS-IPA
+          path: LiveView-iOS.ipa

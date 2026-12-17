@@ -1,0 +1,60 @@
+name: LiveView
+options:
+  bundleIdPrefix: com.liveview
+  deploymentTarget:
+    iOS: "15.0"
+  xcodeVersion: "15.4"
+packages:
+  LiveKit:
+    url: https://github.com/livekit/client-sdk-swift.git
+    exactVersion: "2.0.16"
+targets:
+  LiveView:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: Sources
+      - path: Resources
+    dependencies:
+      - package: LiveKit
+        product: LiveKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.liveview.stream
+        PRODUCT_NAME: LiveView
+        MARKETING_VERSION: "2.3.3"
+        CURRENT_PROJECT_VERSION: "12"
+        SWIFT_VERSION: "5.9"
+        SWIFT_STRICT_CONCURRENCY: minimal
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: LiveView
+        CFBundleName: LiveView
+        CFBundleIdentifier: com.liveview.stream
+        CFBundleShortVersionString: "2.3.3"
+        CFBundleVersion: "12"
+        UILaunchScreen: {}
+        UIUserInterfaceStyle: Dark
+        UIRequiresFullScreen: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UIBackgroundModes:
+          - audio
+          - voip
+        NSCameraUsageDescription: "LiveView cần quyền camera để phát hình ảnh trực tiếp lên kênh của bạn."
+        NSMicrophoneUsageDescription: "LiveView cần quyền micro để thu âm rõ nét cho luồng phát trực tiếp."
+        NSLocalNetworkUsageDescription: "LiveView sử dụng kết nối mạng để phát và xem trực tiếp độ trễ thấp."

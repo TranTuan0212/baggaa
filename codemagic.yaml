@@ -1,0 +1,47 @@
+workflows:
+  ios-liveview-unsigned:
+    name: Build LiveView iOS (.ipa)
+    max_build_duration: 30
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Install XcodeGen
+        script: |
+          brew install xcodegen
+
+      - name: Generate Xcode project
+        script: |
+          xcodegen generate
+
+      - name: Resolve Swift Package dependencies
+        script: |
+          xcodebuild -resolvePackageDependencies \
+            -project LiveView.xcodeproj \
+            -scheme LiveView
+
+      - name: Build unsigned Release app
+        script: |
+          xcodebuild \
+            -project LiveView.xcodeproj \
+            -scheme LiveView \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            clean build
+
+      - name: Package LiveView-iOS.ipa
+        script: |
+          rm -rf dist LiveView-iOS.ipa
+          mkdir -p dist/Payload
+          cp -R build/Build/Products/Release-iphoneos/LiveView.app dist/Payload/
+          cd dist
+          zip -r -9 ../LiveView-iOS.ipa Payload
+          cd ..
+          ls -lh LiveView-iOS.ipa
+
+    artifacts:
+      - LiveView-iOS.ipa

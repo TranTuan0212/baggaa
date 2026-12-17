@@ -1,0 +1,234 @@
+import Foundation
+
+struct ServerAPIError: LocalizedError {
+    let code: String
+    var errorDescription: String? { ServerApi.friendlyError(code) }
+}
+
+struct LoginResponse: Decodable {
+    let accessToken: String
+    let role: String
+    let expiresAt: Double?
+    let serverTime: Double?
+}
+
+struct MeResponse: Decodable {
+    let username: String
+    let role: String
+    let expiresAt: Double?
+    let serverTime: Double?
+}
+
+struct SwitchRoleResponse: Decodable {
+    let accessToken: String
+    let role: String
+}
+
+struct PublisherClaimResponse: Decodable {
+    let sessionId: String
+    let room: String
+    let url: String
+    let token: String
+    let heartbeatIntervalMs: Int?
+    let expiresAt: Double?
+    let serverTime: Double?
+}
+
+struct HeartbeatResponse: Decodable {
+    let status: String?
+    let expiresAt: Double?
+    let serverTime: Double?
+}
+
+struct ViewerJoinResponse: Decodable {
+    let sessionId: String
+    let publisher: String
+    let room: String
+    let url: String
+    let token: String
+    let expiresAt: Double?
+    let serverTime: Double?
+}
+
+struct LiveSessionItem: Decodable, Identifiable {
+    let publisher: String
+    let sessionId: String
+    let deviceId: String?
+    let deviceName: String?
+    var id: String { publisher }
+}
+
+struct SessionsResponse: Decodable {
+    let sessions: [LiveSessionItem]
+}
+
+struct AdminActiveSession: Decodable {
+    let sessionId: String?
+    let deviceId: String?
+    let deviceName: String?
+}
+
+struct AdminAccountItem: Decodable, Identifiable {
+    let username: String
+    let roles: [String]
+    let online: Bool
+    let publisherDeviceId: String?
+    let publisherDeviceName: String?
+    let activeSession: AdminActiveSession?
+    var id: String { username }
+}
+
+struct AdminUsersResponse: Decodable {
+    let users: [AdminAccountItem]
+}
+
+enum ServerApi {
+    private static let baseURL = LVTheme.fixedServerAPI
+
+    static func isTerminalAuthCode(_ code: String) -> Bool {
+        let terms = [
+            "ACCOUNT_EXPIRED", "DEVICE_UNBOUND", "DEVICE_SLOT_FULL",
+            "ACCOUNT_REVOKED", "SESSION_REVOKED", "INVALID_APP_SIGNATURE", "UNAUTHORIZED"
+        ]
+        return terms.contains { code.contains($0) }
+    }
+
+    static func friendlyError(_ code: String) -> String {
+        if code.contains("INVALID_CREDENTIALS") { return "Sai tên đăng nhập hoặc mật khẩu" }
+        if code.contains("ACCOUNT_EXPIRED") { return "Tài khoản đã hết hạn sử dụng" }
+        if code.contains("DEVICE_UNBOUND") { return "Thiết bị đã bị quản trị viên gỡ — vui lòng đăng nhập lại" }
+        if code.contains("SESSION_REVOKED") { return "Phiên đăng nhập đã bị thu hồi — vui lòng đăng nhập lại" }
+        if code.contains("ACCOUNT_REVOKED") { return "Tài khoản đã bị khóa hoặc đã bị xóa" }
+        if code.contains("PUBLISHER_LOCKED_TO_OTHER_DEVICE") { return "Slot phát đang ghim cho thiết bị khác" }
+        if code.contains("DEVICE_KEY_REQUIRED") { return "Cần nhập mã bảo vệ phòng xem" }
+        if code.contains("NO_PUBLISHER") { return "Kênh phát hiện chưa trực tuyến" }
+        if code.contains("UNAUTHORIZED") { return "Phiên đăng nhập đã hết hạn" }
+        return code
+    }
+
+    private static func makeRequest(path: String, method: String = "POST", token: String? = nil, body: [String: Any]? = nil) throws -> URLRequest {
+        guard let url = URL(string: baseURL + path) else {
+            throw ServerAPIError(code: "INVALID_URL")
+        }
+        var req = URLRequest(url: url, timeoutInterval: 10)
+        req.httpMethod = method
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("ios", forHTTPHeaderField: "X-Client-Type")
+        req.setValue(KeychainDeviceId.deviceId, forHTTPHeaderField: "X-Device-Id")
+        req.setValue(KeychainDeviceId.deviceModel, forHTTPHeaderField: "X-Device-Model")
+        if let token, !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        if let body {
+            req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        return req
+    }
+
+    private static func perform<T: Decodable>(_ req: URLRequest, as type: T.Type) async throws -> T {
+        let (data, response) = try await URLSession.shared.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if !(200...299).contains(status) {
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let err = obj["error"] as? String, !err.isEmpty {
+                throw ServerAPIError(code: err)
+            }
+            throw ServerAPIError(code: "HTTP_\(status)")
+        }
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    static func login(username: String, password: String) async throws -> LoginResponse {
+        let req = try makeRequest(path: "/v1/auth/login", body: ["username": username, "password": password])
+        return try await perform(req, as: LoginResponse.self)
+    }
+
+    static func me(token: String) async throws -> MeResponse {
+        let req = try makeRequest(path: "/v1/auth/me", method: "GET", token: token)
+        return try await perform(req, as: MeResponse.self)
+    }
+
+    static func switchRole(token: String, role: String) async throws -> SwitchRoleResponse {
+        let req = try makeRequest(path: "/v1/auth/switch-role", token: token, body: ["role": role])
+        return try await perform(req, as: SwitchRoleResponse.self)
+    }
+
+    static func claimPublisher(token: String, deviceKey: String) async throws -> PublisherClaimResponse {
+        let req = try makeRequest(path: "/v1/publisher/claim", token: token, body: ["deviceKey": deviceKey])
+        return try await perform(req, as: PublisherClaimResponse.self)
+    }
+
+    static func heartbeat(token: String, sessionId: String) async throws -> HeartbeatResponse {
+        let req = try makeRequest(path: "/v1/publisher/heartbeat", token: token, body: ["sessionId": sessionId])
+        return try await perform(req, as: HeartbeatResponse.self)
+    }
+
+    static func releasePublisher(token: String, sessionId: String) async {
+        guard let req = try? makeRequest(path: "/v1/publisher/claim", method: "DELETE", token: token, body: ["sessionId": sessionId]) else { return }
+        _ = try? await URLSession.shared.data(for: req)
+    }
+
+    static func listSessions(token: String) async throws -> [LiveSessionItem] {
+        let req = try makeRequest(path: "/v1/session", method: "GET", token: token)
+        return try await perform(req, as: SessionsResponse.self).sessions
+    }
+
+    static func listAdminUsers(token: String) async throws -> [AdminAccountItem] {
+        let req = try makeRequest(path: "/v1/admin/users", method: "GET", token: token)
+        return try await perform(req, as: AdminUsersResponse.self).users
+    }
+
+    static func joinViewer(token: String, publisher: String, deviceKey: String = "") async throws -> ViewerJoinResponse {
+        let req = try makeRequest(path: "/v1/viewer/join", token: token, body: ["publisher": publisher, "deviceKey": deviceKey])
+        return try await perform(req, as: ViewerJoinResponse.self)
+    }
+
+    static func sendControl(token: String, publisher: String, type: String, isAdmin: Bool, details: [String: Any] = [:]) async throws {
+        var payload = details
+        payload["publisher"] = publisher
+        payload["type"] = type
+        let req = try makeRequest(path: isAdmin ? "/v1/admin/command" : "/v1/control", token: token, body: payload)
+        let (data, response) = try await URLSession.shared.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if !(200...299).contains(status) {
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let err = obj["error"] as? String {
+                throw ServerAPIError(code: err)
+            }
+            throw ServerAPIError(code: "HTTP_\(status)")
+        }
+    }
+
+    static func listenEvents(
+        token: String,
+        onEvent: @escaping @Sendable (String, Data) -> Void
+    ) async throws {
+        var req = try makeRequest(path: "/v1/events", method: "GET", token: token)
+        req.timeoutInterval = 60
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        let (bytes, response) = try await URLSession.shared.bytes(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if !(200...299).contains(status) {
+            throw ServerAPIError(code: status == 401 ? "UNAUTHORIZED" : "HTTP_\(status)")
+        }
+        var currentEvent = "message"
+        var dataLines: [String] = []
+        for try await line in bytes.lines {
+            if Task.isCancelled { break }
+            if line.hasPrefix(":") { continue }
+            if line.hasPrefix("event:") {
+                currentEvent = String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+            } else if line.hasPrefix("data:") {
+                dataLines.append(String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces))
+            } else if line.isEmpty && !dataLines.isEmpty {
+                let raw = dataLines.joined(separator: "\n")
+                onEvent(currentEvent, Data(raw.utf8))
+                currentEvent = "message"
+                dataLines.removeAll(keepingCapacity: true)
+            }
+        }
+    }
+}
