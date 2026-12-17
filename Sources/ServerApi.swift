@@ -155,13 +155,33 @@ enum ServerApi {
         return try await perform(req, as: SwitchRoleResponse.self)
     }
 
-    static func claimPublisher(token: String, deviceKey: String) async throws -> PublisherClaimResponse {
-        let req = try makeRequest(path: "/v1/publisher/claim", token: token, body: ["deviceKey": deviceKey])
+    static func claimPublisher(
+        token: String,
+        deviceKey: String,
+        batteryPercent: Int = -1,
+        charging: Bool? = nil,
+        thermalLabel: String = ""
+    ) async throws -> PublisherClaimResponse {
+        var body: [String: Any] = ["deviceKey": deviceKey]
+        if (0...100).contains(batteryPercent) { body["batteryPercent"] = batteryPercent }
+        if let charging { body["charging"] = charging }
+        if !thermalLabel.isEmpty { body["thermalLabel"] = thermalLabel }
+        let req = try makeRequest(path: "/v1/publisher/claim", token: token, body: body)
         return try await perform(req, as: PublisherClaimResponse.self)
     }
 
-    static func heartbeat(token: String, sessionId: String) async throws -> HeartbeatResponse {
-        let req = try makeRequest(path: "/v1/publisher/heartbeat", token: token, body: ["sessionId": sessionId])
+    static func heartbeat(
+        token: String,
+        sessionId: String,
+        batteryPercent: Int = -1,
+        charging: Bool? = nil,
+        thermalLabel: String = ""
+    ) async throws -> HeartbeatResponse {
+        var body: [String: Any] = ["sessionId": sessionId]
+        if (0...100).contains(batteryPercent) { body["batteryPercent"] = batteryPercent }
+        if let charging { body["charging"] = charging }
+        if !thermalLabel.isEmpty { body["thermalLabel"] = thermalLabel }
+        let req = try makeRequest(path: "/v1/publisher/heartbeat", token: token, body: body)
         return try await perform(req, as: HeartbeatResponse.self)
     }
 

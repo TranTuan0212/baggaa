@@ -245,7 +245,16 @@ final class SessionStore: ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = true
 
         do {
-            let claim = try await ServerApi.claimPublisher(token: token, deviceKey: "")
+            updateDeviceTelemetry()
+            let batState = UIDevice.current.batteryState
+            let isCharging = (batState == .charging || batState == .full)
+            let claim = try await ServerApi.claimPublisher(
+                token: token,
+                deviceKey: "",
+                batteryPercent: batteryPercent,
+                charging: isCharging,
+                thermalLabel: thermalLabel
+            )
             publisherSessionId = claim.sessionId
             configureAudioSession(isPublisher: true)
 
@@ -384,7 +393,16 @@ final class SessionStore: ObservableObject {
                 try? await Task.sleep(nanoseconds: UInt64(clampedMs) * 1_000_000)
                 if Task.isCancelled || !running { break }
                 do {
-                    _ = try await ServerApi.heartbeat(token: token, sessionId: publisherSessionId)
+                    updateDeviceTelemetry()
+                    let batState = UIDevice.current.batteryState
+                    let isCharging = (batState == .charging || batState == .full)
+                    _ = try await ServerApi.heartbeat(
+                        token: token,
+                        sessionId: publisherSessionId,
+                        batteryPercent: batteryPercent,
+                        charging: isCharging,
+                        thermalLabel: thermalLabel
+                    )
                 } catch let err as ServerAPIError {
                     if ServerApi.isTerminalAuthCode(err.code) {
                         forceLogout(message: ServerApi.friendlyError(err.code))
