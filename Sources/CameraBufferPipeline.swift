@@ -67,9 +67,10 @@ final class HapticFeedbackPlayer {
 }
 
 /// Pipeline thu Camera (sau/truoc hoac USB-C iPadOS 17+) day qua LiveKit BufferCapturer:
+/// - Mac dinh 720p @ 60fps muot nhu camera goc (inputPriority + chon dung format 420f/420v 60fps + tat HDR).
 /// - Zero-copy fast path khi brightness=0 & irLevel=0 (0% tai GPU thua).
 /// - Xu ly that SET_BRIGHTNESS (-100..+100) & SET_IR_LEVEL (0..100% don sac + tuong phan) bang Metal CIContext.
-/// - Tu giam FPS & do phan giai (352x288 @ 8fps) khi nong, dung han captureSession khi standby 0 nguoi xem.
+/// - Chi ha nhe xuong 30fps khi qua nhiet (.critical), dung han captureSession khi standby 0 nguoi xem.
 final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     let videoTrack: LocalVideoTrack
     private let bufferCapturer: BufferCapturer
@@ -89,19 +90,20 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     private var desiredPosition: AVCaptureDevice.Position = .back
     private var brightness: Int = 0       // -100..+100
     private var irLevel: Int = 0          // 0..100
-    private var minFrameIntervalSec: Double = 1.0 / 15.0
+    private var minFrameIntervalSec: Double = 0.0
     private var lastFrameSentUptime: Double = 0
     private var isStandbyPaused = false
     private var isRunning = false
-    private var isHotMode = false
+    private var isCriticalThermal = false
     private var hasCapturedFirstFrame = false
     private var firstFrameContinuation: CheckedContinuation<Void, Never>?
     private var interruptionObserver: NSObjectProtocol?
 
     private(set) var usingExternalCamera = false
+    private(set) var activeFps: Int = 60
 
     override init() {
-        let opts = BufferCaptureOptions(dimensions: Dimensions(width: 640, height: 480), fps: 15)
+        let opts = BufferCaptureOptions(dimensions: Dimensions(width: 720, height: 1280), fps: 60)
         let track = LocalVideoTrack.createBufferTrack(name: "live-video", source: .camera, options: opts)
         self.videoTrack = track
         self.bufferCapturer = track.capturer as! BufferCapturer
@@ -123,11 +125,11 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         stop()
     }
 
-    func start(position: AVCaptureDevice.Position, isHot: Bool) async -> Bool {
+    func start(position: AVCaptureDevice.Position, isCritical: Bool) async -> Bool {
         paramLock.lock()
         desiredPosition = position
-        isHotMode = isHot
-        minFrameIntervalSec = isHot ? (1.0 / 8.0) : (1.0 / 15.0)
+        isCriticalThermal = isCritical
+        minFrameIntervalSec = isCritical ? (1.0 / 32.0) : 0.0
         isStandbyPaused = false
         hasCapturedFirstFrame = false
         paramLock.unlock()
@@ -135,7 +137,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         let configured = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             sessionQueue.async { [weak self] in
                 guard let self else { cont.resume(returning: false); return }
-                let ok = self.configureSessionLocked(position: position, isHot: isHot)
+                let ok = self.configureSessionLocked(position: position, isCritical: isCritical)
                 if ok {
                     self.captureSession.startRunning()
                     self.paramLock.lock()
@@ -155,13 +157,13 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     func switchPosition(_ position: AVCaptureDevice.Position) {
         paramLock.lock()
         desiredPosition = position
-        let hot = isHotMode
+        let critical = isCriticalThermal
         let standby = isStandbyPaused
         paramLock.unlock()
 
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            _ = self.configureSessionLocked(position: position, isHot: hot)
+            _ = self.configureSessionLocked(position: position, isCritical: critical)
             if !standby && !self.captureSession.isRunning {
                 self.captureSession.startRunning()
             }
@@ -191,24 +193,18 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         }
     }
 
-    func applyThermalMode(isHot: Bool) {
+    func applyThermalMode(isCritical: Bool) {
         paramLock.lock()
-        let changed = (isHotMode != isHot)
-        isHotMode = isHot
-        minFrameIntervalSec = isHot ? (1.0 / 8.0) : (1.0 / 15.0)
+        let changed = (isCriticalThermal != isCritical)
+        isCriticalThermal = isCritical
+        minFrameIntervalSec = isCritical ? (1.0 / 32.0) : 0.0
         let active = isRunning
         paramLock.unlock()
 
         guard changed && active else { return }
         sessionQueue.async { [weak self] in
-            guard let self else { return }
-            self.captureSession.beginConfiguration()
-            let targetPreset: AVCaptureSession.Preset = isHot ? .cif352x288 : .vga640x480
-            if self.captureSession.canSetSessionPreset(targetPreset) {
-                self.captureSession.sessionPreset = targetPreset
-            }
-            self.applyDeviceFpsLocked(self.currentDevice, fps: isHot ? 8 : 15)
-            self.captureSession.commitConfiguration()
+            guard let self, let dev = self.currentDevice else { return }
+            self.applyDeviceFpsLocked(dev, targetFps: isCritical ? 30 : 60)
         }
     }
 
@@ -300,22 +296,13 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         return (builtIn, false)
     }
 
-    private func configureSessionLocked(position: AVCaptureDevice.Position, isHot: Bool) -> Bool {
+    private func configureSessionLocked(position: AVCaptureDevice.Position, isCritical: Bool) -> Bool {
         let (device, isExt) = discoverCamera(position: position)
         guard let device else { return false }
         usingExternalCamera = isExt
 
         captureSession.beginConfiguration()
         defer { captureSession.commitConfiguration() }
-
-        let targetPreset: AVCaptureSession.Preset = isHot ? .cif352x288 : .vga640x480
-        if captureSession.canSetSessionPreset(targetPreset) {
-            captureSession.sessionPreset = targetPreset
-        } else if captureSession.canSetSessionPreset(.vga640x480) {
-            captureSession.sessionPreset = .vga640x480
-        } else if captureSession.canSetSessionPreset(.medium) {
-            captureSession.sessionPreset = .medium
-        }
 
         if let existingInput = currentInput {
             captureSession.removeInput(existingInput)
@@ -342,6 +329,35 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
             videoOutput = out
         }
 
+        // Dung .inputPriority de chon dung format 720p @ 60fps tu cam bien (preset .vga640x480/.hd1280x720 bi ep 30fps).
+        let targetFps = isCritical ? 30 : 60
+        if let bestFmt = selectBestHighFpsFormat(for: device, targetWidth: 1280, targetHeight: 720, wantFps: 60.0) {
+            captureSession.sessionPreset = .inputPriority
+            do {
+                try device.lockForConfiguration()
+                device.activeFormat = bestFmt
+                if bestFmt.isVideoHDRSupported {
+                    device.automaticallyAdjustsVideoHDREnabled = false
+                    device.isVideoHDREnabled = false
+                }
+                if let (duration, applied) = bestFrameDuration(for: bestFmt, desiredFps: Double(targetFps)) {
+                    device.activeVideoMinFrameDuration = duration
+                    device.activeVideoMaxFrameDuration = duration
+                    activeFps = applied
+                }
+                device.unlockForConfiguration()
+            } catch {
+                activeFps = 30
+            }
+        } else {
+            if captureSession.canSetSessionPreset(.hd1280x720) {
+                captureSession.sessionPreset = .hd1280x720
+            } else if captureSession.canSetSessionPreset(.vga640x480) {
+                captureSession.sessionPreset = .vga640x480
+            }
+            applyDeviceFpsLocked(device, targetFps: targetFps)
+        }
+
         if let conn = videoOutput?.connection(with: .video) {
             if conn.isVideoOrientationSupported {
                 conn.videoOrientation = .portrait
@@ -349,25 +365,100 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
             if conn.isVideoMirroringSupported {
                 conn.isVideoMirrored = (!isExt && position == .front)
             }
+            if conn.isVideoStabilizationSupported {
+                // Tat chong rung de giam do tre buffer (0 frame delay).
+                conn.preferredVideoStabilizationMode = .off
+            }
         }
 
-        applyDeviceFpsLocked(device, fps: isHot ? 8 : 15)
         return true
     }
 
-    private func applyDeviceFpsLocked(_ device: AVCaptureDevice?, fps: Int) {
-        guard let device else { return }
-        let targetFps = Double(max(6, min(30, fps)))
-        let supported = device.activeFormat.videoSupportedFrameRateRanges.contains { range in
-            targetFps >= range.minFrameRate && targetFps <= range.maxFrameRate
+    private func selectBestHighFpsFormat(for device: AVCaptureDevice, targetWidth: Int, targetHeight: Int, wantFps: Double) -> AVCaptureDevice.Format? {
+        let targetArea = targetWidth * targetHeight
+        var bestFormat: AVCaptureDevice.Format?
+        var bestScore = Int.min
+
+        for fmt in device.formats {
+            let subType = CMFormatDescriptionGetMediaSubType(fmt.formatDescription)
+            let is420f = (subType == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+            let is420v = (subType == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+            // Chi chon 8-bit NV12 chuan phan cung (bo 10-bit HDR de khong keo tut FPS / nong GPU).
+            guard is420f || is420v else { continue }
+
+            let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
+            let w = Int(dims.width)
+            let h = Int(dims.height)
+            guard w >= 640, h >= 480, w <= 1920, h <= 1080 else { continue }
+
+            let maxRate = fmt.videoSupportedFrameRateRanges.map(\.maxFrameRate).max() ?? 0
+            let has60 = maxRate >= (wantFps - 0.5)
+            let has30 = maxRate >= 29.5
+            guard has60 || has30 else { continue }
+
+            var score = 0
+            if has60 { score += 100_000 } else { score += 10_000 }
+            if w == targetWidth && h == targetHeight {
+                score += 50_000
+            } else {
+                let areaDiff = abs((w * h) - targetArea)
+                score -= areaDiff / 500
+            }
+            if is420f { score += 500 }
+            // Uu tien format khong HDR (nhieu may iPhone co cap format 720p@60 thuong va HDR).
+            if !fmt.isVideoHDRSupported { score += 200 }
+            if fmt.isVideoBinned { score += 100 }
+
+            if score > bestScore {
+                bestScore = score
+                bestFormat = fmt
+            }
         }
-        guard supported else { return }
+        return bestFormat
+    }
+
+    /// Kep CMTime trong dung [range.minFrameDuration, range.maxFrameDuration] de tranh NSException tren cam bien 59.94fps.
+    private func bestFrameDuration(for format: AVCaptureDevice.Format, desiredFps: Double) -> (CMTime, Int)? {
+        var bestRange: AVFrameRateRange?
+        var bestClamped = 0.0
+        var bestDist = Double.greatestFiniteMagnitude
+        for range in format.videoSupportedFrameRateRanges {
+            let clamped = max(range.minFrameRate, min(range.maxFrameRate, desiredFps))
+            let dist = abs(clamped - desiredFps)
+            if dist < bestDist {
+                bestDist = dist
+                bestClamped = clamped
+                bestRange = range
+            }
+        }
+        guard let range = bestRange else { return nil }
+        let clampedDur: CMTime
+        if desiredFps >= range.maxFrameRate - 0.5 {
+            clampedDur = range.minFrameDuration
+        } else {
+            let raw = CMTime(value: 1, timescale: CMTimeScale(max(1, Int32(floor(bestClamped)))))
+            if CMTimeCompare(raw, range.minFrameDuration) < 0 {
+                clampedDur = range.minFrameDuration
+            } else if CMTimeCompare(raw, range.maxFrameDuration) > 0 {
+                clampedDur = range.maxFrameDuration
+            } else {
+                clampedDur = raw
+            }
+        }
+        return (clampedDur, max(15, Int(round(bestClamped))))
+    }
+
+    private func applyDeviceFpsLocked(_ device: AVCaptureDevice?, targetFps: Int) {
+        guard let device,
+              let (duration, applied) = bestFrameDuration(for: device.activeFormat, desiredFps: Double(max(15, min(60, targetFps)))) else {
+            return
+        }
         do {
             try device.lockForConfiguration()
-            let duration = CMTime(value: 1, timescale: CMTimeScale(targetFps))
             device.activeVideoMinFrameDuration = duration
             device.activeVideoMaxFrameDuration = duration
             device.unlockForConfiguration()
+            activeFps = applied
         } catch {}
     }
 
@@ -387,7 +478,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
             firstFrameContinuation = cont
             paramLock.unlock()
 
-            // Fallback an toan sau 900ms: bom 1 frame den 640x480 de publishVideoTrack khong bao gio timeout.
+            // Fallback an toan sau 900ms: bom 1 frame den 720x1280 de publishVideoTrack khong bao gio timeout.
             outputQueue.asyncAfter(deadline: .now() + 0.9) { [weak self] in
                 guard let self else { return }
                 self.paramLock.lock()
@@ -395,7 +486,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                 self.firstFrameContinuation = nil
                 self.paramLock.unlock()
                 if let pending {
-                    if let seed = self.makeSeedPixelBuffer(width: 640, height: 480) {
+                    if let seed = self.makeSeedPixelBuffer(width: 720, height: 1280) {
                         self.bufferCapturer.capture(seed, timeStampNs: VideoCapturer.createTimeStampNs(), rotation: ._0)
                     }
                     pending.resume()
@@ -451,7 +542,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         let minInterval = minFrameIntervalSec
         let curBrightness = brightness
         let curIr = irLevel
-        let shouldDrop = paused || (now - lastFrameSentUptime < minInterval)
+        let shouldDrop = paused || (minInterval > 0 && (now - lastFrameSentUptime < minInterval))
         if !shouldDrop {
             lastFrameSentUptime = now
             hasCapturedFirstFrame = true

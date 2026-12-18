@@ -19,6 +19,7 @@ final class SessionStore: ObservableObject {
     @Published var batteryPercent: Int = -1
     @Published var thermalLabel: String = "Mát"
     @Published var thermalIsWarn = false
+    @Published var thermalIsCritical = false
     @Published var cameraPosition: AVCaptureDevice.Position = .back
     @Published var usingExternalCamera = false
     @Published var showDimOverlay = false
@@ -77,6 +78,13 @@ final class SessionStore: ObservableObject {
             Task { @MainActor in self?.updateDeviceTelemetry() }
         }
         NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.restoreBrightnessWhileLeavingForeground() }
+        }
+        NotificationCenter.default.addObserver(
             forName: UIApplication.didEnterBackgroundNotification,
             object: nil,
             queue: .main
@@ -92,22 +100,27 @@ final class SessionStore: ObservableObject {
         case .nominal:
             thermalLabel = "Mát"
             thermalIsWarn = false
+            thermalIsCritical = false
         case .fair:
             thermalLabel = "Ấm nhẹ"
             thermalIsWarn = false
+            thermalIsCritical = false
         case .serious:
             thermalLabel = "Đang nóng"
             thermalIsWarn = true
+            thermalIsCritical = false
         case .critical:
             thermalLabel = "Quá nhiệt"
             thermalIsWarn = true
+            thermalIsCritical = true
         @unknown default:
             thermalLabel = "Ổn định"
             thermalIsWarn = false
+            thermalIsCritical = false
         }
-        // Tu dong ha FPS (8fps) & do phan giai (352x288) ngay khi may bao nong trong luc dang phat.
+        // Giu muot 60fps o muc thuong/am/nong; chi ha nhe xuong 30fps khi may bao qua nhiet (.critical).
         if role == "publisher" && running {
-            cameraPipeline?.applyThermalMode(isHot: thermalIsWarn)
+            cameraPipeline?.applyThermalMode(isCritical: thermalIsCritical)
         }
     }
 
@@ -272,10 +285,20 @@ final class SessionStore: ObservableObject {
                 cameraPipeline?.resumeIfNeededAfterForeground()
             }
             Task { await verifyOnlineOnForeground() }
+        case .inactive:
+            restoreBrightnessWhileLeavingForeground()
         case .background:
             handleAppEnteredBackground()
         default:
             break
+        }
+    }
+
+    /// Khoi phuc do sang ngay tai willResignActive/.inactive (truoc khi iOS khoa API chinh do sang o background).
+    /// Khong xoa savedScreenBrightness o day de neu nguoi dung huy vuot quay lai .active thi van keo lai 0.0 duoc.
+    private func restoreBrightnessWhileLeavingForeground() {
+        if let prev = savedScreenBrightness {
+            UIScreen.main.brightness = prev
         }
     }
 
@@ -424,17 +447,19 @@ final class SessionStore: ObservableObject {
 
             let liveRoom = Room(delegate: self)
             room = liveRoom
+            let videoPublishOpts = VideoPublishOptions(
+                encoding: VideoEncoding(maxBitrate: 2_500_000, maxFps: 60),
+                simulcast: false,
+                preferredCodec: .h264,
+                degradationPreference: .maintainFramerate
+            )
             let roomOptions = RoomOptions(
                 defaultAudioCaptureOptions: AudioCaptureOptions(
                     echoCancellation: false,
                     noiseSuppression: false,
                     autoGainControl: true
                 ),
-                defaultVideoPublishOptions: VideoPublishOptions(
-                    encoding: VideoEncoding(maxBitrate: 420_000, maxFps: 15),
-                    simulcast: false,
-                    preferredCodec: .h264
-                ),
+                defaultVideoPublishOptions: videoPublishOpts,
                 defaultAudioPublishOptions: AudioPublishOptions(
                     encoding: .presetSpeech,
                     dtx: false
@@ -446,22 +471,19 @@ final class SessionStore: ObservableObject {
 
             let pipeline = CameraBufferPipeline()
             cameraPipeline = pipeline
-            let camStarted = await pipeline.start(position: cameraPosition, isHot: thermalIsWarn)
+            let camStarted = await pipeline.start(position: cameraPosition, isCritical: thermalIsCritical)
             guard camStarted else {
                 throw NSError(domain: "LiveView", code: -1, userInfo: [NSLocalizedDescriptionKey: "Không khởi động được camera thiết bị"])
             }
             usingExternalCamera = pipeline.usingExternalCamera
             _ = try await liveRoom.localParticipant.publish(
                 videoTrack: pipeline.videoTrack,
-                options: VideoPublishOptions(
-                    encoding: VideoEncoding(maxBitrate: 420_000, maxFps: 15),
-                    simulcast: false,
-                    preferredCodec: .h264
-                )
+                options: videoPublishOpts
             )
             running = true
             standbyPaused = false
-            statusText = usingExternalCamera ? "Đang phát trực tiếp (Camera ngoài) · Âm thanh BẬT" : "Đang phát trực tiếp · Âm thanh BẬT"
+            let fpsTag = "\(pipeline.activeFps)fps"
+            statusText = usingExternalCamera ? "Đang phát trực tiếp (Camera ngoài · \(fpsTag)) · Âm thanh BẬT" : "Đang phát trực tiếp (\(fpsTag)) · Âm thanh BẬT"
             startPublisherHeartbeat(intervalMs: claim.heartbeatIntervalMs ?? 5000)
             evaluatePublisherStandby()
         } catch let err as ServerAPIError {

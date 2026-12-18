@@ -57,7 +57,7 @@ struct PublisherView: View {
                             metricChip(label: "Âm thanh", value: store.running ? "Đang bật" : "Chờ bật", tint: LVTheme.primary)
                         }
 
-                        Text("Màn hình đen 100%: tắt sáng hoàn toàn, không chữ, ẩn thanh Home và không chạm thoát được; tự nghỉ camera sau 8s khi 0 người xem và tự giảm 8fps/352×288 khi máy nóng. Khi vuốt ra Home hoặc bấm nút khóa máy, app sẽ tự dừng phát và thoát hẳn.")
+                        Text("Phát chuẩn HD 720p @ 60fps mượt như camera gốc (tự nghỉ camera sau 8s khi 0 người xem để mát máy). Màn hình đen 100%: không chữ, ẩn thanh Home và không chạm thoát được; khi vuốt ra Home hoặc bấm nút khóa máy, màn hình tự sáng lại và app thoát hẳn.")
                             .font(.system(size: 12))
                             .foregroundColor(LVTheme.textSecondary)
                     }
