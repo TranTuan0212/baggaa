@@ -24,6 +24,8 @@ final class SessionStore: ObservableObject {
     @Published var showDimOverlay = false
     @Published var permissionDeniedMessage = ""
     private var savedScreenBrightness: CGFloat?
+    private var isTerminatingOnLeave = false
+    private var exitBgTaskId: UIBackgroundTaskIdentifier = .invalid
 
     @Published var activePublisher = ""
     @Published var adminWantedPublisher = ""
@@ -73,6 +75,13 @@ final class SessionStore: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in self?.updateDeviceTelemetry() }
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.handleAppEnteredBackground() }
         }
     }
 
@@ -233,12 +242,20 @@ final class SessionStore: ObservableObject {
         if savedScreenBrightness == nil {
             savedScreenBrightness = UIScreen.main.brightness
         }
-        UIScreen.main.brightness = 0.01
-        showDimOverlay = true
+        UIScreen.main.brightness = 0.0
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            showDimOverlay = true
+        }
     }
 
     func disableDimScreen() {
-        showDimOverlay = false
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            showDimOverlay = false
+        }
         if let prev = savedScreenBrightness {
             UIScreen.main.brightness = prev
             savedScreenBrightness = nil
@@ -249,23 +266,88 @@ final class SessionStore: ObservableObject {
         switch phase {
         case .active:
             if showDimOverlay {
-                UIScreen.main.brightness = 0.01
+                UIScreen.main.brightness = 0.0
             }
             if role == "publisher" && running && !standbyPaused {
                 cameraPipeline?.resumeIfNeededAfterForeground()
             }
             Task { await verifyOnlineOnForeground() }
         case .background:
-            // Khoi phuc do sang he thong khi thoat ra man hinh chinh, NHUNG giu nguyen phien phat/thu am chay nen!
-            if let prev = savedScreenBrightness {
-                UIScreen.main.brightness = prev
-            }
-            if running {
-                configureAudioSession(isPublisher: role == "publisher")
-            }
+            handleAppEnteredBackground()
         default:
             break
         }
+    }
+
+    /// Khi o che do Phat (dac biet dang bat Man hinh den) ma nguoi dung vuot ra Home hoac bam nut khoa may:
+    /// tra lai do sang man hinh, dung sach Camera/Micro/LiveKit, nha phien tren server va thoat han app.
+    private func handleAppEnteredBackground() {
+        if let prev = savedScreenBrightness {
+            UIScreen.main.brightness = prev
+            savedScreenBrightness = nil
+        }
+        if role == "publisher" && (showDimOverlay || running) {
+            terminatePublisherOnLeaveOrLock()
+            return
+        }
+        if running {
+            configureAudioSession(isPublisher: false)
+        }
+    }
+
+    private func terminatePublisherOnLeaveOrLock() {
+        guard !isTerminatingOnLeave else { return }
+        isTerminatingOnLeave = true
+        userStoppedManually = true
+
+        reconnectTask?.cancel(); reconnectTask = nil
+        heartbeatTask?.cancel(); heartbeatTask = nil
+        standbyTask?.cancel(); standbyTask = nil
+        sseTask?.cancel(); sseTask = nil
+        pollTask?.cancel(); pollTask = nil
+
+        let oldSid = publisherSessionId
+        let oldTok = token
+        publisherSessionId = ""
+        running = false
+        standbyPaused = false
+        UIApplication.shared.isIdleTimerDisabled = false
+
+        cameraPipeline?.stop()
+        cameraPipeline = nil
+
+        AudioManager.shared.sessionConfiguration = nil
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+
+        let activeRoom = room
+        room = nil
+
+        exitBgTaskId = UIApplication.shared.beginBackgroundTask(withName: "LiveViewCleanExit") { [weak self] in
+            Task { @MainActor in self?.finishCleanExit() }
+        }
+
+        // Gioi han toi da 1.0s de khong bao gio bi treo ke ca khi mat mang.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            Task { @MainActor in self?.finishCleanExit() }
+        }
+
+        Task {
+            if let activeRoom {
+                await activeRoom.disconnect()
+            }
+            if !oldSid.isEmpty && !oldTok.isEmpty {
+                await ServerApi.releasePublisher(token: oldTok, sessionId: oldSid)
+            }
+            self.finishCleanExit()
+        }
+    }
+
+    private func finishCleanExit() {
+        if exitBgTaskId != .invalid {
+            UIApplication.shared.endBackgroundTask(exitBgTaskId)
+            exitBgTaskId = .invalid
+        }
+        exit(0)
     }
 
     private func ensurePublisherPermissions() async -> Bool {

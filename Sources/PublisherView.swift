@@ -57,7 +57,7 @@ struct PublisherView: View {
                             metricChip(label: "Âm thanh", value: store.running ? "Đang bật" : "Chờ bật", tint: LVTheme.primary)
                         }
 
-                        Text("Màn hình tối 1% trong app: giữ chạy cả Hình ảnh + Âm thanh. Tự nghỉ camera sau 8s khi 0 người xem và tự giảm 8fps/352×288 khi máy nóng. Nếu thoát ra Home hoặc khóa nút nguồn, iOS sẽ giữ Micro chạy nền (tự mở lại Camera khi quay về app).")
+                        Text("Màn hình đen 100%: tắt sáng hoàn toàn, không chữ, ẩn thanh Home và không chạm thoát được; tự nghỉ camera sau 8s khi 0 người xem và tự giảm 8fps/352×288 khi máy nóng. Khi vuốt ra Home hoặc bấm nút khóa máy, app sẽ tự dừng phát và thoát hẳn.")
                             .font(.system(size: 12))
                             .foregroundColor(LVTheme.textSecondary)
                     }
@@ -100,7 +100,7 @@ struct PublisherView: View {
                         Button {
                             store.enableDimScreen()
                         } label: {
-                            Label("Màn hình tối (Tiết kiệm pin & mát máy)", systemImage: "moon.fill")
+                            Label("Màn hình đen (Ẩn thanh Home & khóa chạm)", systemImage: "moon.fill")
                                 .font(.system(size: 14, weight: .bold))
                                 .frame(maxWidth: .infinity, minHeight: 48)
                                 .background(LVTheme.primaryGradient)
@@ -151,30 +151,9 @@ struct PublisherView: View {
                 .padding(12)
             }
 
-            if store.showDimOverlay {
-                Color.black
-                    .ignoresSafeArea()
-                    .overlay(
-                        VStack(spacing: 8) {
-                            Text("LiveView đang phát trực tiếp ở chế độ tiết kiệm pin")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundColor(Color(white: 0.25))
-                                .multilineTextAlignment(.center)
-                            Text("Chạm đúp vào màn hình để mở lại\n(Giữ app mở trong chế độ này để phát cả Hình + Tiếng)")
-                                .font(.system(size: 12))
-                                .foregroundColor(Color(white: 0.20))
-                                .multilineTextAlignment(.center)
-                        }
-                        .padding(24)
-                    )
-                    .onTapGesture(count: 2) {
-                        store.disableDimScreen()
-                    }
-                    .statusBar(hidden: true)
-            }
         }
-        .onDisappear {
-            store.disableDimScreen()
+        .fullScreenCover(isPresented: $store.showDimOverlay) {
+            BlackoutScreenView()
         }
         .sheet(isPresented: $showSettings) {
             SettingsSheetView()
@@ -196,5 +175,62 @@ struct PublisherView: View {
         .background(LVTheme.panelBg)
         .cornerRadius(10)
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(LVTheme.cardStroke, lineWidth: 1))
+    }
+}
+
+/// Man hinh den tuyet doi 100% (#000000): khong chu, an thanh Home, khong cham/vuot mo lai.
+private struct BlackoutScreenView: View {
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            if #unavailable(iOS 16.0) {
+                LegacyBlackoutControllerView().ignoresSafeArea()
+            }
+        }
+        .contentShape(Rectangle())
+        .allowsHitTesting(true)
+        .statusBar(hidden: true)
+        .hideSystemOverlaysIfAvailable()
+        .interactiveDismissDisabled(true)
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func hideSystemOverlaysIfAvailable() -> some View {
+        if #available(iOS 16.0, *) {
+            self.persistentSystemOverlays(.hidden)
+        } else {
+            self
+        }
+    }
+}
+
+/// Ho tro an thanh Home cho iOS 15 (noi chua co .persistentSystemOverlays(.hidden)).
+private struct LegacyBlackoutControllerView: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> LegacyBlackoutViewController {
+        LegacyBlackoutViewController()
+    }
+
+    func updateUIViewController(_ uiViewController: LegacyBlackoutViewController, context: Context) {
+        uiViewController.setNeedsUpdateOfHomeIndicatorAutoHidden()
+        uiViewController.setNeedsStatusBarAppearanceUpdate()
+    }
+}
+
+private final class LegacyBlackoutViewController: UIViewController {
+    override var prefersStatusBarHidden: Bool { true }
+    override var prefersHomeIndicatorAutoHidden: Bool { true }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        view.isUserInteractionEnabled = true
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        setNeedsUpdateOfHomeIndicatorAutoHidden()
+        setNeedsStatusBarAppearanceUpdate()
     }
 }
