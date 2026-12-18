@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct PublisherView: View {
     @EnvironmentObject var store: SessionStore
@@ -56,7 +57,7 @@ struct PublisherView: View {
                             metricChip(label: "Âm thanh", value: store.running ? "Đang bật" : "Chờ bật", tint: LVTheme.primary)
                         }
 
-                        Text("Chế độ mát máy & chạy nền: tự nghỉ camera sau 8s khi 0 người xem và bật lại tức thì khi có người vào. Bấm Màn hình tối để hạ độ sáng 1% hoặc thoát ra màn hình chính (vẫn giữ âm thanh chạy nền).")
+                        Text("Màn hình tối 1% trong app: giữ chạy cả Hình ảnh + Âm thanh. Tự nghỉ camera sau 8s khi 0 người xem và tự giảm 8fps/352×288 khi máy nóng. Nếu thoát ra Home hoặc khóa nút nguồn, iOS sẽ giữ Micro chạy nền (tự mở lại Camera khi quay về app).")
                             .font(.system(size: 12))
                             .foregroundColor(LVTheme.textSecondary)
                     }
@@ -64,6 +65,30 @@ struct PublisherView: View {
                     .background(LVTheme.cardBg)
                     .cornerRadius(14)
                     .overlay(RoundedRectangle(cornerRadius: 14).stroke(LVTheme.cardStroke, lineWidth: 1))
+
+                    if !store.permissionDeniedMessage.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(store.permissionDeniedMessage)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundColor(Color(hex: 0xFF99A6))
+                            Button {
+                                if let url = URL(string: UIApplication.openSettingsURLString) {
+                                    UIApplication.shared.open(url)
+                                }
+                            } label: {
+                                Label("Mở Cài đặt iOS để cấp quyền", systemImage: "gear")
+                                    .font(.system(size: 13, weight: .bold))
+                                    .frame(maxWidth: .infinity, minHeight: 40)
+                                    .background(LVTheme.primaryGradient)
+                                    .foregroundColor(.white)
+                                    .cornerRadius(10)
+                            }
+                        }
+                        .padding(12)
+                        .background(LVTheme.dangerBg)
+                        .cornerRadius(12)
+                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(LVTheme.danger.opacity(0.6), lineWidth: 1))
+                    }
 
                     // Actions card
                     VStack(alignment: .leading, spacing: 10) {
@@ -107,7 +132,7 @@ struct PublisherView: View {
                         }
 
                         Button {
-                            Task { await store.stopActiveSession(releaseOnServer: true) }
+                            store.stopPublisherManually()
                         } label: {
                             Text("■ Dừng phát")
                                 .font(.system(size: 14, weight: .bold))
@@ -135,7 +160,7 @@ struct PublisherView: View {
                                 .font(.system(size: 13, weight: .medium))
                                 .foregroundColor(Color(white: 0.25))
                                 .multilineTextAlignment(.center)
-                            Text("Chạm đúp vào màn hình để mở lại\nhoặc bấm nút nguồn / thoát về màn hình chính")
+                            Text("Chạm đúp vào màn hình để mở lại\n(Giữ app mở trong chế độ này để phát cả Hình + Tiếng)")
                                 .font(.system(size: 12))
                                 .foregroundColor(Color(white: 0.20))
                                 .multilineTextAlignment(.center)

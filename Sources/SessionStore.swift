@@ -1,5 +1,4 @@
 import AVFoundation
-import AudioToolbox
 import Foundation
 import LiveKit
 import SwiftUI
@@ -23,6 +22,7 @@ final class SessionStore: ObservableObject {
     @Published var cameraPosition: AVCaptureDevice.Position = .back
     @Published var usingExternalCamera = false
     @Published var showDimOverlay = false
+    @Published var permissionDeniedMessage = ""
     private var savedScreenBrightness: CGFloat?
 
     @Published var activePublisher = ""
@@ -42,9 +42,13 @@ final class SessionStore: ObservableObject {
     private var publisherSessionId = ""
     private var handledCommandIds = Set<String>()
     private var room: Room?
+    private var cameraPipeline: CameraBufferPipeline?
+    private let haptics = HapticFeedbackPlayer()
+    private var userStoppedManually = false
     private var heartbeatTask: Task<Void, Never>?
     private var sseTask: Task<Void, Never>?
     private var standbyTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
     private var sliderTask: Task<Void, Never>?
 
@@ -91,6 +95,10 @@ final class SessionStore: ObservableObject {
         @unknown default:
             thermalLabel = "Ổn định"
             thermalIsWarn = false
+        }
+        // Tu dong ha FPS (8fps) & do phan giai (352x288) ngay khi may bao nong trong luc dang phat.
+        if role == "publisher" && running {
+            cameraPipeline?.applyThermalMode(isHot: thermalIsWarn)
         }
     }
 
@@ -176,17 +184,30 @@ final class SessionStore: ObservableObject {
     }
 
     func logout() {
+        userStoppedManually = true
+        reconnectTask?.cancel(); reconnectTask = nil
         Task {
             await stopActiveSession(releaseOnServer: true)
             forceLogout(message: "")
         }
     }
 
+    func stopPublisherManually() {
+        userStoppedManually = true
+        reconnectTask?.cancel(); reconnectTask = nil
+        Task {
+            await stopActiveSession(releaseOnServer: true)
+            statusText = "Đã dừng phát trực tiếp"
+        }
+    }
+
     private func forceLogout(message: String) {
+        userStoppedManually = true
         sseTask?.cancel(); sseTask = nil
         pollTask?.cancel(); pollTask = nil
         heartbeatTask?.cancel(); heartbeatTask = nil
         standbyTask?.cancel(); standbyTask = nil
+        reconnectTask?.cancel(); reconnectTask = nil
         Task { await disconnectRoomOnly() }
         defaults.removeObject(forKey: kToken)
         defaults.removeObject(forKey: kUser)
@@ -230,6 +251,9 @@ final class SessionStore: ObservableObject {
             if showDimOverlay {
                 UIScreen.main.brightness = 0.01
             }
+            if role == "publisher" && running && !standbyPaused {
+                cameraPipeline?.resumeIfNeededAfterForeground()
+            }
             Task { await verifyOnlineOnForeground() }
         case .background:
             // Khoi phuc do sang he thong khi thoat ra man hinh chinh, NHUNG giu nguyen phien phat/thu am chay nen!
@@ -244,9 +268,60 @@ final class SessionStore: ObservableObject {
         }
     }
 
+    private func ensurePublisherPermissions() async -> Bool {
+        let camStatus = AVCaptureDevice.authorizationStatus(for: .video)
+        let camGranted: Bool
+        if camStatus == .authorized {
+            camGranted = true
+        } else if camStatus == .notDetermined {
+            camGranted = await AVCaptureDevice.requestAccess(for: .video)
+        } else {
+            camGranted = false
+        }
+
+        let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        let micGranted: Bool
+        if micStatus == .authorized {
+            micGranted = true
+        } else if micStatus == .notDetermined {
+            micGranted = await AVCaptureDevice.requestAccess(for: .audio)
+        } else {
+            micGranted = false
+        }
+
+        if !camGranted || !micGranted {
+            var missing: [String] = []
+            if !camGranted { missing.append("Camera") }
+            if !micGranted { missing.append("Micro") }
+            permissionDeniedMessage = "Thiếu quyền \(missing.joined(separator: " & ")). Hãy mở Cài đặt iOS → LiveView để cấp quyền rồi bấm Kết nối lại."
+            statusText = "Thiếu quyền \(missing.joined(separator: " & "))"
+            return false
+        }
+        permissionDeniedMessage = ""
+        return true
+    }
+
+    private func schedulePublisherAutoReconnect(delaySeconds: UInt64 = 4) {
+        guard role == "publisher", isAuthenticated, !token.isEmpty, !userStoppedManually else { return }
+        guard reconnectTask == nil else { return }
+        statusText = "Mất kết nối — tự động phát lại sau \(delaySeconds)s…"
+        reconnectTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delaySeconds * 1_000_000_000)
+            guard let self else { return }
+            let cancelled = Task.isCancelled
+            self.reconnectTask = nil
+            if cancelled || self.userStoppedManually || !self.isAuthenticated || self.role != "publisher" { return }
+            await self.startPublisher()
+        }
+    }
+
     func startPublisher() async {
+        userStoppedManually = false
+        reconnectTask?.cancel(); reconnectTask = nil
         await stopActiveSession(releaseOnServer: true)
         guard !token.isEmpty else { return }
+        guard await ensurePublisherPermissions() else { return }
+
         statusText = "Đang khởi tạo kênh phát…"
         handledCommandIds.removeAll()
         UIApplication.shared.isIdleTimerDisabled = true
@@ -268,7 +343,6 @@ final class SessionStore: ObservableObject {
             let liveRoom = Room(delegate: self)
             room = liveRoom
             let roomOptions = RoomOptions(
-                defaultCameraCaptureOptions: makeCameraOptions(),
                 defaultAudioCaptureOptions: AudioCaptureOptions(
                     echoCancellation: false,
                     noiseSuppression: false,
@@ -279,15 +353,25 @@ final class SessionStore: ObservableObject {
                     simulcast: false,
                     preferredCodec: .h264
                 ),
-                defaultAudioPublishOptions: AudioPublishOptions(dtx: false),
+                defaultAudioPublishOptions: AudioPublishOptions(
+                    encoding: .presetSpeech,
+                    dtx: false
+                ),
                 suspendLocalVideoTracksInBackground: false
             )
             try await liveRoom.connect(url: claim.url, token: claim.token, roomOptions: roomOptions)
             _ = try await liveRoom.localParticipant.setMicrophone(enabled: true)
-            _ = try await liveRoom.localParticipant.setCamera(
-                enabled: true,
-                captureOptions: makeCameraOptions(),
-                publishOptions: VideoPublishOptions(
+
+            let pipeline = CameraBufferPipeline()
+            cameraPipeline = pipeline
+            let camStarted = await pipeline.start(position: cameraPosition, isHot: thermalIsWarn)
+            guard camStarted else {
+                throw NSError(domain: "LiveView", code: -1, userInfo: [NSLocalizedDescriptionKey: "Không khởi động được camera thiết bị"])
+            }
+            usingExternalCamera = pipeline.usingExternalCamera
+            _ = try await liveRoom.localParticipant.publish(
+                videoTrack: pipeline.videoTrack,
+                options: VideoPublishOptions(
                     encoding: VideoEncoding(maxBitrate: 420_000, maxFps: 15),
                     simulcast: false,
                     preferredCodec: .h264
@@ -314,49 +398,19 @@ final class SessionStore: ObservableObject {
                 forceLogout(message: ServerApi.friendlyError(err.code))
                 return
             }
-            running = false
+            await stopActiveSession(releaseOnServer: false)
             statusText = "Không thể phát: \(ServerApi.friendlyError(err.code))"
+            schedulePublisherAutoReconnect(delaySeconds: 5)
         } catch {
-            running = false
+            await stopActiveSession(releaseOnServer: false)
             statusText = "Lỗi phát trực tiếp: \(error.localizedDescription)"
+            schedulePublisherAutoReconnect(delaySeconds: 5)
         }
     }
 
     func switchPublisherCamera() {
         cameraPosition = (cameraPosition == .back) ? .front : .back
-        guard running, let liveRoom = room else { return }
-        Task {
-            _ = try? await liveRoom.localParticipant.setCamera(
-                enabled: true,
-                captureOptions: makeCameraOptions(),
-                publishOptions: VideoPublishOptions(
-                    encoding: VideoEncoding(maxBitrate: 420_000, maxFps: 15),
-                    simulcast: false,
-                    preferredCodec: .h264
-                )
-            )
-        }
-    }
-
-    private func makeCameraOptions() -> CameraCaptureOptions {
-        let isHot = ProcessInfo.processInfo.thermalState == .serious || ProcessInfo.processInfo.thermalState == .critical
-        let dims = isHot ? Dimensions(width: 320, height: 240) : Dimensions(width: 640, height: 480)
-        let fps = isHot ? 8 : 15
-
-        // Tu dong uu tien camera USB-C ngoai tren iPadOS 17+ neu co cam.
-        if #available(iOS 17.0, *) {
-            let extDiscovery = AVCaptureDevice.DiscoverySession(
-                deviceTypes: [.external],
-                mediaType: .video,
-                position: .unspecified
-            )
-            if let externalCam = extDiscovery.devices.first {
-                usingExternalCamera = true
-                return CameraCaptureOptions(device: externalCam, dimensions: dims, fps: fps)
-            }
-        }
-        usingExternalCamera = false
-        return CameraCaptureOptions(position: cameraPosition, dimensions: dims, fps: fps)
+        cameraPipeline?.switchPosition(cameraPosition)
     }
 
     private func evaluatePublisherStandby() {
@@ -366,17 +420,7 @@ final class SessionStore: ObservableObject {
             standbyTask?.cancel(); standbyTask = nil
             if standbyPaused {
                 standbyPaused = false
-                Task {
-                    _ = try? await liveRoom.localParticipant.setCamera(
-                        enabled: true,
-                        captureOptions: makeCameraOptions(),
-                        publishOptions: VideoPublishOptions(
-                            encoding: VideoEncoding(maxBitrate: 420_000, maxFps: 15),
-                            simulcast: false,
-                            preferredCodec: .h264
-                        )
-                    )
-                }
+                cameraPipeline?.resumeFromStandby()
             }
             statusText = "Đang phát trực tiếp (\(viewerCount) người đang xem)"
         } else {
@@ -386,7 +430,7 @@ final class SessionStore: ObservableObject {
                 if Task.isCancelled { return }
                 guard role == "publisher", running, let curRoom = room, curRoom === liveRoom, curRoom.remoteParticipants.isEmpty else { return }
                 standbyPaused = true
-                _ = try? await curRoom.localParticipant.setCamera(enabled: false)
+                cameraPipeline?.pauseForStandby()
                 statusText = "Đang trực tuyến · Chế độ chờ mát máy (0 người xem)"
             }
         }
@@ -413,6 +457,11 @@ final class SessionStore: ObservableObject {
                 } catch let err as ServerAPIError {
                     if ServerApi.isTerminalAuthCode(err.code) {
                         forceLogout(message: ServerApi.friendlyError(err.code))
+                        break
+                    }
+                    if err.code.contains("LEASE_LOST") {
+                        await stopActiveSession(releaseOnServer: false)
+                        schedulePublisherAutoReconnect(delaySeconds: 3)
                         break
                     }
                     statusText = "Mất nhịp kết nối: \(ServerApi.friendlyError(err.code))"
@@ -586,9 +635,12 @@ final class SessionStore: ObservableObject {
     }
 
     private func disconnectRoomOnly() async {
+        cameraPipeline?.stop()
+        cameraPipeline = nil
         if let active = room {
-            await active.disconnect()
+            // Clear `room` truoc khi disconnect() de didDisconnectWithError khong bat auto-reconnect gia khi dung chu dong.
             room = nil
+            await active.disconnect()
         }
     }
 
@@ -673,10 +725,24 @@ final class SessionStore: ObservableObject {
     // MARK: - Hardware Helpers
 
     private func configureAudioSession(isPublisher: Bool) {
+        // Khoa cau hinh qua LiveKit AudioManager.shared de SDK KHONG ghi de ve mode .videoChat/.voiceChat (tranh bop mic thu xa!).
+        if isPublisher {
+            AudioManager.shared.sessionConfiguration = AudioSessionConfiguration(
+                category: .playAndRecord,
+                categoryOptions: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP, .mixWithOthers],
+                mode: .videoRecording
+            )
+        } else {
+            AudioManager.shared.sessionConfiguration = AudioSessionConfiguration(
+                category: .playback,
+                categoryOptions: [.mixWithOthers],
+                mode: .default
+            )
+        }
         let session = AVAudioSession.sharedInstance()
         do {
             if isPublisher {
-                try session.setCategory(.playAndRecord, mode: .videoRecording, options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers])
+                try session.setCategory(.playAndRecord, mode: .videoRecording, options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP, .mixWithOthers])
             } else {
                 try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             }
@@ -700,18 +766,6 @@ final class SessionStore: ObservableObject {
         }
     }
 
-    private func triggerVibrationPulses(count: Int) {
-        let clamped = max(1, min(4, count))
-        Task {
-            for idx in 0..<clamped {
-                AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
-                if idx + 1 < clamped {
-                    try? await Task.sleep(nanoseconds: 260_000_000)
-                }
-            }
-        }
-    }
-
     private func handleIncomingPublisherCommand(_ data: Data) {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let cmdId = obj["commandId"] as? String, !cmdId.isEmpty,
@@ -721,40 +775,38 @@ final class SessionStore: ObservableObject {
 
         switch type {
         case "R1":
-            triggerVibrationPulses(count: 1)
+            haptics.playPulses(count: 1)
             statusText = "Đã nhận R1 (1 nhịp)"
         case "R2":
-            triggerVibrationPulses(count: 2)
+            haptics.playPulses(count: 2)
             statusText = "Đã nhận R2 (2 nhịp)"
         case "R3":
-            triggerVibrationPulses(count: 3)
+            haptics.playPulses(count: 3)
             statusText = "Đã nhận R3 (3 nhịp)"
         case "R4":
-            triggerVibrationPulses(count: 4)
+            haptics.playPulses(count: 4)
             statusText = "Đã nhận R4 (4 nhịp)"
         case "SET_BRIGHTNESS":
-            let level = (obj["brightness"] as? Int) ?? 0
-            applyCameraExposureBias(level)
+            let level = (obj["brightness"] as? NSNumber)?.intValue ?? 0
+            cameraPipeline?.setBrightness(level)
             statusText = "Độ sáng khung hình: \(level)"
         case "SET_IR_LEVEL":
-            let level = (obj["level"] as? Int) ?? 0
+            let level = (obj["level"] as? NSNumber)?.intValue ?? 0
+            cameraPipeline?.setIrLevel(level)
             statusText = "Bộ lọc hình ảnh: \(level)%"
+        case "FLASH":
+            let enabled = (obj["enabled"] as? Bool) ?? false
+            cameraPipeline?.setTorch(enabled: enabled)
+            statusText = enabled ? "Đèn flash: Bật" : "Đèn flash: Tắt"
+        case "CAMERA":
+            if let facing = obj["facing"] as? String {
+                cameraPosition = (facing == "front") ? .front : .back
+                cameraPipeline?.switchPosition(cameraPosition)
+                statusText = cameraPosition == .front ? "Đã chuyển Camera Trước" : "Đã chuyển Camera Sau"
+            }
         default:
             break
         }
-    }
-
-    private func applyCameraExposureBias(_ level: Int) {
-        guard let dev = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: cameraPosition) else { return }
-        let clamped = Float(max(-100, min(100, level))) / 100.0
-        let bias = clamped >= 0
-            ? clamped * min(dev.maxExposureTargetBias, 2.0)
-            : clamped * abs(max(dev.minExposureTargetBias, -2.0))
-        do {
-            try dev.lockForConfiguration()
-            dev.setExposureTargetBias(bias, completionHandler: nil)
-            dev.unlockForConfiguration()
-        } catch {}
     }
 }
 
@@ -808,9 +860,17 @@ extension SessionStore: RoomDelegate {
 
     nonisolated func room(_ room: Room, didDisconnectWithError error: LiveKitError?) {
         Task { @MainActor in
+            guard self.room === room else { return }
+            self.cameraPipeline?.stop()
+            self.cameraPipeline = nil
             self.remoteVideoTrack = nil
             self.running = false
-            self.statusText = "Kết nối luồng trực tiếp đã ngắt"
+            self.standbyPaused = false
+            if self.role == "publisher" && !self.userStoppedManually {
+                self.schedulePublisherAutoReconnect(delaySeconds: 4)
+            } else {
+                self.statusText = "Kết nối luồng trực tiếp đã ngắt"
+            }
         }
     }
 }
