@@ -448,7 +448,7 @@ final class SessionStore: ObservableObject {
             let liveRoom = Room(delegate: self)
             room = liveRoom
             let videoPublishOpts = VideoPublishOptions(
-                encoding: VideoEncoding(maxBitrate: 2_500_000, maxFps: 60),
+                encoding: VideoEncoding(maxBitrate: 3_000_000, maxFps: 60),
                 simulcast: false,
                 preferredCodec: .h264,
                 degradationPreference: .maintainFramerate
@@ -482,7 +482,7 @@ final class SessionStore: ObservableObject {
             )
             running = true
             standbyPaused = false
-            let fpsTag = "\(pipeline.activeFps)fps"
+            let fpsTag = "\(pipeline.activeDimensionsText) · \(pipeline.activeFps)fps"
             statusText = usingExternalCamera ? "Đang phát trực tiếp (Camera ngoài · \(fpsTag)) · Âm thanh BẬT" : "Đang phát trực tiếp (\(fpsTag)) · Âm thanh BẬT"
             startPublisherHeartbeat(intervalMs: claim.heartbeatIntervalMs ?? 5000)
             evaluatePublisherStandby()

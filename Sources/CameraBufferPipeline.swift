@@ -67,7 +67,7 @@ final class HapticFeedbackPlayer {
 }
 
 /// Pipeline thu Camera (sau/truoc hoac USB-C iPadOS 17+) day qua LiveKit BufferCapturer:
-/// - Mac dinh 720p @ 60fps muot nhu camera goc (inputPriority + chon dung format 420f/420v 60fps + tat HDR).
+/// - Mac dinh ty le 4:3 full-FOV (goc rong 100% nhu camera goc iPhone) @ 60fps muot (inputPriority + chon format videoFieldOfView rong nhat + videoZoomFactor=1.0 + tat HDR).
 /// - Zero-copy fast path khi brightness=0 & irLevel=0 (0% tai GPU thua).
 /// - Xu ly that SET_BRIGHTNESS (-100..+100) & SET_IR_LEVEL (0..100% don sac + tuong phan) bang Metal CIContext.
 /// - Chi ha nhe xuong 30fps khi qua nhiet (.critical), dung han captureSession khi standby 0 nguoi xem.
@@ -101,9 +101,10 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
 
     private(set) var usingExternalCamera = false
     private(set) var activeFps: Int = 60
+    private(set) var activeDimensionsText: String = "4:3"
 
     override init() {
-        let opts = BufferCaptureOptions(dimensions: Dimensions(width: 720, height: 1280), fps: 60)
+        let opts = BufferCaptureOptions(dimensions: Dimensions(width: 1080, height: 1440), fps: 60)
         let track = LocalVideoTrack.createBufferTrack(name: "live-video", source: .camera, options: opts)
         self.videoTrack = track
         self.bufferCapturer = track.capturer as! BufferCapturer
@@ -329,13 +330,14 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
             videoOutput = out
         }
 
-        // Dung .inputPriority de chon dung format 720p @ 60fps tu cam bien (preset .vga640x480/.hd1280x720 bi ep 30fps).
+        // Dung .inputPriority + chon dung format 4:3 full-FOV (videoFieldOfView rong nhat) @ 60fps de du 100% goc rong nhu camera goc iPhone.
         let targetFps = isCritical ? 30 : 60
-        if let bestFmt = selectBestHighFpsFormat(for: device, targetWidth: 1280, targetHeight: 720, wantFps: 60.0) {
+        if let bestFmt = selectBestFullFovHighFpsFormat(for: device, wantFps: 60.0) {
             captureSession.sessionPreset = .inputPriority
             do {
                 try device.lockForConfiguration()
                 device.activeFormat = bestFmt
+                device.videoZoomFactor = 1.0
                 if bestFmt.isVideoHDRSupported {
                     device.automaticallyAdjustsVideoHDREnabled = false
                     device.isVideoHDREnabled = false
@@ -345,13 +347,15 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                     device.activeVideoMaxFrameDuration = duration
                     activeFps = applied
                 }
+                let d = CMVideoFormatDescriptionGetDimensions(bestFmt.formatDescription)
+                activeDimensionsText = "\(d.height)×\(d.width)"
                 device.unlockForConfiguration()
             } catch {
                 activeFps = 30
             }
         } else {
-            if captureSession.canSetSessionPreset(.hd1280x720) {
-                captureSession.sessionPreset = .hd1280x720
+            if captureSession.canSetSessionPreset(.photo) {
+                captureSession.sessionPreset = .photo
             } else if captureSession.canSetSessionPreset(.vga640x480) {
                 captureSession.sessionPreset = .vga640x480
             }
@@ -366,7 +370,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                 conn.isVideoMirrored = (!isExt && position == .front)
             }
             if conn.isVideoStabilizationSupported {
-                // Tat chong rung de giam do tre buffer (0 frame delay).
+                // Tat chong rung de giam do tre buffer (0 frame delay) VA tranh crop vien khung hinh.
                 conn.preferredVideoStabilizationMode = .off
             }
         }
@@ -374,38 +378,51 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         return true
     }
 
-    private func selectBestHighFpsFormat(for device: AVCaptureDevice, targetWidth: Int, targetHeight: Int, wantFps: Double) -> AVCaptureDevice.Format? {
-        let targetArea = targetWidth * targetHeight
-        var bestFormat: AVCaptureDevice.Format?
-        var bestScore = Int.min
-
-        for fmt in device.formats {
+    /// Chon format NV12 8-bit @ 60fps co goc nhin (videoFieldOfView) rong nhat & ty le 4:3 full cam bien nhu app Camera goc iPhone.
+    /// Khong gioi han h <= 1080 vi nhieu may iPhone co format 4:3 full-FOV 60fps la 1440x1080 hoac 1920x1440.
+    private func selectBestFullFovHighFpsFormat(for device: AVCaptureDevice, wantFps: Double) -> AVCaptureDevice.Format? {
+        let candidates: [(AVCaptureDevice.Format, Int, Int, Bool, Bool, Bool)] = device.formats.compactMap { fmt in
             let subType = CMFormatDescriptionGetMediaSubType(fmt.formatDescription)
             let is420f = (subType == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
             let is420v = (subType == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
-            // Chi chon 8-bit NV12 chuan phan cung (bo 10-bit HDR de khong keo tut FPS / nong GPU).
-            guard is420f || is420v else { continue }
+            guard is420f || is420v else { return nil }
 
             let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
             let w = Int(dims.width)
             let h = Int(dims.height)
-            guard w >= 640, h >= 480, w <= 1920, h <= 1080 else { continue }
+            guard w >= 640, h >= 480, w <= 2048, h <= 1536 else { return nil }
 
             let maxRate = fmt.videoSupportedFrameRateRanges.map(\.maxFrameRate).max() ?? 0
             let has60 = maxRate >= (wantFps - 0.5)
             let has30 = maxRate >= 29.5
-            guard has60 || has30 else { continue }
+            guard has60 || has30 else { return nil }
 
+            return (fmt, w, h, has60, is420f, abs((Double(w) / Double(h)) - (4.0 / 3.0)) < 0.06)
+        }
+        guard !candidates.isEmpty else { return nil }
+
+        let poolForFov = candidates.filter { $0.3 }
+        let maxFov = (poolForFov.isEmpty ? candidates : poolForFov)
+            .map { $0.0.videoFieldOfView }
+            .max() ?? 0
+
+        let idealArea = 1440 * 1080
+        var bestFormat: AVCaptureDevice.Format?
+        var bestScore = Int.min
+
+        for (fmt, w, h, has60, is420f, isFourThree) in candidates {
             var score = 0
-            if has60 { score += 100_000 } else { score += 10_000 }
-            if w == targetWidth && h == targetHeight {
-                score += 50_000
-            } else {
-                let areaDiff = abs((w * h) - targetArea)
-                score -= areaDiff / 500
+            if has60 { score += 200_000 } else { score += 10_000 }
+            // Uu tien cao nhat cho format giu tron goc rong quang hoc cua cam bien (tranh format 720p bi crop zoom).
+            if fmt.videoFieldOfView >= maxFov - 1.5 {
+                score += 80_000
             }
+            score += Int(fmt.videoFieldOfView * 400)
+            // Uu tien ty le 4:3 full cam bien iPhone (tranh cat 25% vien cua ty le 16:9).
+            if isFourThree { score += 45_000 }
+            // Trong cac format 4:3 full-FOV 60fps, uu tien do phan giai gan 1440x1080 (net, ma hoa H.264 60fps cuc nhe).
+            score -= abs((w * h) - idealArea) / 2000
             if is420f { score += 500 }
-            // Uu tien format khong HDR (nhieu may iPhone co cap format 720p@60 thuong va HDR).
             if !fmt.isVideoHDRSupported { score += 200 }
             if fmt.isVideoBinned { score += 100 }
 
@@ -478,7 +495,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
             firstFrameContinuation = cont
             paramLock.unlock()
 
-            // Fallback an toan sau 900ms: bom 1 frame den 720x1280 de publishVideoTrack khong bao gio timeout.
+            // Fallback an toan sau 900ms: bom 1 frame den 960x1280 (ty le 3:4) de publishVideoTrack khong bao gio timeout.
             outputQueue.asyncAfter(deadline: .now() + 0.9) { [weak self] in
                 guard let self else { return }
                 self.paramLock.lock()
@@ -486,7 +503,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                 self.firstFrameContinuation = nil
                 self.paramLock.unlock()
                 if let pending {
-                    if let seed = self.makeSeedPixelBuffer(width: 720, height: 1280) {
+                    if let seed = self.makeSeedPixelBuffer(width: 960, height: 1280) {
                         self.bufferCapturer.capture(seed, timeStampNs: VideoCapturer.createTimeStampNs(), rotation: ._0)
                     }
                     pending.resume()
