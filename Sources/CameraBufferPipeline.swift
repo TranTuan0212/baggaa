@@ -464,10 +464,8 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         }
         guard !candidates.isEmpty else { return nil }
 
-        // Loc cung dinh dang 4:3 truoc khi tinh maxFov de dinh dang 16:9 KHONG bao gio cuop diem gay cat 25% tren/duoi.
-        let fourThreePool = candidates.filter { $0.5 }
-        let effectivePool = fourThreePool.isEmpty ? candidates : fourThreePool
-        let maxFov = effectivePool
+        let poolForFov = candidates.filter { $0.3 }
+        let maxFov = (poolForFov.isEmpty ? candidates : poolForFov)
             .map { $0.0.videoFieldOfView }
             .max() ?? 0
 
@@ -475,16 +473,16 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         var bestFormat: AVCaptureDevice.Format?
         var bestScore = Int.min
 
-        for (fmt, w, h, _, is420f, isFourThree) in effectivePool {
+        for (fmt, w, h, has60, is420f, isFourThree) in candidates {
             var score = 0
-            // Uu tien TUYET DOI cho format 4:3 giu 100% goc rong quang hoc cua cam bien (du khung hinh nhu app Camera goc).
-            if fmt.videoFieldOfView >= maxFov - 1.0 {
-                score += 250_000
+            if has60 { score += 200_000 } else { score += 10_000 }
+            // Giu nguyen cong thuc chon format full-FOV 4:3 nhu ban truoc khi them ma hoa (v2.3.15).
+            if fmt.videoFieldOfView >= maxFov - 1.5 {
+                score += 80_000
             }
-            score += Int(fmt.videoFieldOfView * 1200)
-            if isFourThree { score += 120_000 }
-            // Uu tien do phan giai gan 1440x1080 (khop 100% BufferCaptureOptions 1080x1440, khong bi WebRTC crop).
-            score -= abs((w * h) - idealArea) / 1500
+            score += Int(fmt.videoFieldOfView * 400)
+            if isFourThree { score += 45_000 }
+            score -= abs((w * h) - idealArea) / 2000
             if is420f { score += 500 }
             if !fmt.isVideoHDRSupported { score += 200 }
             if fmt.isVideoBinned { score += 100 }
