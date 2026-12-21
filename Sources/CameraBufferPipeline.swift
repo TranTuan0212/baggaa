@@ -3,6 +3,7 @@ import AudioToolbox
 import CoreHaptics
 import CoreImage
 import CoreMedia
+import CoreMotion
 import CoreVideo
 import Foundation
 import LiveKit
@@ -83,6 +84,8 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     private var currentDevice: AVCaptureDevice?
     private var currentInput: AVCaptureDeviceInput?
     private var videoOutput: AVCaptureVideoDataOutput?
+    private let motionManager = CMMotionManager()
+    private var currentVideoOrientation: AVCaptureVideoOrientation = .portrait
     private var pixelBufferPool: CVPixelBufferPool?
     private var poolWidth = 0
     private var poolHeight = 0
@@ -270,6 +273,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         paramLock.lock()
         isStandbyPaused = true
         paramLock.unlock()
+        stopMotionOrientationTracking()
         sessionQueue.async { [weak self] in
             guard let self else { return }
             if self.captureSession.isRunning {
@@ -284,6 +288,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         let active = isRunning
         paramLock.unlock()
         guard active else { return }
+        startMotionOrientationTracking()
         sessionQueue.async { [weak self] in
             guard let self else { return }
             if !self.captureSession.isRunning {
@@ -297,6 +302,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         let shouldRun = isRunning && !isStandbyPaused
         paramLock.unlock()
         guard shouldRun else { return }
+        startMotionOrientationTracking()
         sessionQueue.async { [weak self] in
             guard let self else { return }
             if !self.captureSession.isRunning {
@@ -313,6 +319,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         firstFrameContinuation = nil
         paramLock.unlock()
         cont?.resume()
+        stopMotionOrientationTracking()
 
         let session = captureSession
         sessionQueue.async { [weak self] in
@@ -421,7 +428,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
 
         if let conn = videoOutput?.connection(with: .video) {
             if conn.isVideoOrientationSupported {
-                conn.videoOrientation = .portrait
+                conn.videoOrientation = currentVideoOrientation
             }
             if conn.isVideoMirroringSupported {
                 conn.isVideoMirrored = (!isExt && position == .front)
@@ -431,6 +438,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                 conn.preferredVideoStabilizationMode = .off
             }
         }
+        startMotionOrientationTracking()
 
         paramLock.lock()
         let curFocusMode = focusModeSetting
@@ -439,6 +447,40 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         applyFocusLocked(device, mode: curFocusMode, lensPos: curLensPos)
 
         return true
+    }
+
+    private func startMotionOrientationTracking() {
+        guard motionManager.isAccelerometerAvailable, !motionManager.isAccelerometerActive else { return }
+        motionManager.accelerometerUpdateInterval = 0.5
+        let q = OperationQueue()
+        q.maxConcurrentOperationCount = 1
+        motionManager.startAccelerometerUpdates(to: q) { [weak self] data, _ in
+            guard let self, let acc = data?.acceleration else { return }
+            let ax = acc.x
+            let ay = acc.y
+            let next: AVCaptureVideoOrientation?
+            if abs(ax) > abs(ay) + 0.25 {
+                next = (ax < 0) ? .landscapeRight : .landscapeLeft
+            } else if abs(ay) > abs(ax) + 0.25 {
+                next = (ay <= 0) ? .portrait : .portraitUpsideDown
+            } else {
+                next = nil
+            }
+            guard let orientation = next else { return }
+            self.sessionQueue.async { [weak self] in
+                guard let self, self.currentVideoOrientation != orientation else { return }
+                self.currentVideoOrientation = orientation
+                if let conn = self.videoOutput?.connection(with: .video), conn.isVideoOrientationSupported {
+                    conn.videoOrientation = orientation
+                }
+            }
+        }
+    }
+
+    private func stopMotionOrientationTracking() {
+        if motionManager.isAccelerometerActive {
+            motionManager.stopAccelerometerUpdates()
+        }
     }
 
     /// Chon format NV12 8-bit @ 60fps co goc nhin (videoFieldOfView) rong nhat & ty le 4:3 full cam bien nhu app Camera goc iPhone.
