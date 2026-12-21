@@ -65,6 +65,7 @@ final class SessionStore: ObservableObject {
     private let kToken = "lv_ios_token"
     private let kUser = "lv_ios_user"
     private let kRole = "lv_ios_role"
+    private let kBlackoutArmed = "lv_ios_blackout_armed"
 
     init() {
         UIDevice.current.isBatteryMonitoringEnabled = true
@@ -96,6 +97,21 @@ final class SessionStore: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in self?.handleAppEnteredBackground() }
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            // Ghi xoa dong bo ngay tren main thread khi bi vuot tat nong luc dang an man hinh den.
+            let ud = UserDefaults.standard
+            if ud.bool(forKey: "lv_ios_blackout_armed") {
+                ud.removeObject(forKey: "lv_ios_token")
+                ud.removeObject(forKey: "lv_ios_user")
+                ud.removeObject(forKey: "lv_ios_role")
+                ud.removeObject(forKey: "lv_ios_blackout_armed")
+                ud.synchronize()
+            }
         }
     }
 
@@ -132,6 +148,11 @@ final class SessionStore: ObservableObject {
 
     // Kiem tra online bat buoc moi lan mo app / quay lai foreground (KHONG tin cache local).
     func restoreSessionOnline() async {
+        // Neu lan truoc thoat app / tat nguon trong luc dang an man hinh den -> xoa phien & bat dang nhap lai.
+        if defaults.bool(forKey: kBlackoutArmed) {
+            clearSavedCredentialsSync()
+            return
+        }
         guard let savedToken = defaults.string(forKey: kToken), !savedToken.isEmpty else { return }
         isCheckingSession = true
         defer { isCheckingSession = false }
@@ -237,9 +258,7 @@ final class SessionStore: ObservableObject {
         standbyTask?.cancel(); standbyTask = nil
         reconnectTask?.cancel(); reconnectTask = nil
         Task { await disconnectRoomOnly() }
-        defaults.removeObject(forKey: kToken)
-        defaults.removeObject(forKey: kUser)
-        defaults.removeObject(forKey: kRole)
+        clearSavedCredentialsSync()
         token = ""
         username = ""
         role = ""
@@ -255,6 +274,14 @@ final class SessionStore: ObservableObject {
         if !message.isEmpty { loginError = message }
     }
 
+    private func clearSavedCredentialsSync() {
+        defaults.removeObject(forKey: kToken)
+        defaults.removeObject(forKey: kUser)
+        defaults.removeObject(forKey: kRole)
+        defaults.removeObject(forKey: kBlackoutArmed)
+        defaults.synchronize()
+    }
+
     // MARK: - Publisher (Bản Thu iOS)
 
     func enableDimScreen() {
@@ -262,6 +289,8 @@ final class SessionStore: ObservableObject {
             savedScreenBrightness = UIScreen.main.brightness
         }
         UIScreen.main.brightness = 0.0
+        defaults.set(true, forKey: kBlackoutArmed)
+        defaults.synchronize()
         var tx = Transaction()
         tx.disablesAnimations = true
         withTransaction(tx) {
@@ -270,6 +299,7 @@ final class SessionStore: ObservableObject {
     }
 
     func disableDimScreen() {
+        defaults.removeObject(forKey: kBlackoutArmed)
         var tx = Transaction()
         tx.disablesAnimations = true
         withTransaction(tx) {
@@ -308,15 +338,16 @@ final class SessionStore: ObservableObject {
         }
     }
 
-    /// Khi o che do Phat (dac biet dang bat Man hinh den) ma nguoi dung vuot ra Home hoac bam nut khoa may:
+    /// Khi o che do Phat ma nguoi dung vuot ra Home hoac bam nut khoa may:
     /// tra lai do sang man hinh, dung sach Camera/Micro/LiveKit, nha phien tren server va thoat han app.
+    /// Neu dang o Man hinh den (showDimOverlay == true) -> dang xuat tai khoan luon truoc khi thoat.
     private func handleAppEnteredBackground() {
         if let prev = savedScreenBrightness {
             UIScreen.main.brightness = prev
             savedScreenBrightness = nil
         }
         if role == "publisher" && (showDimOverlay || running) {
-            terminatePublisherOnLeaveOrLock()
+            terminatePublisherOnLeaveOrLock(logoutAccount: showDimOverlay)
             return
         }
         if running {
@@ -324,7 +355,7 @@ final class SessionStore: ObservableObject {
         }
     }
 
-    private func terminatePublisherOnLeaveOrLock() {
+    private func terminatePublisherOnLeaveOrLock(logoutAccount: Bool) {
         guard !isTerminatingOnLeave else { return }
         isTerminatingOnLeave = true
         userStoppedManually = true
@@ -341,6 +372,18 @@ final class SessionStore: ObservableObject {
         running = false
         standbyPaused = false
         UIApplication.shared.isIdleTimerDisabled = false
+
+        if logoutAccount {
+            // Xoa va ep ghi dia (synchronize) ngay truoc khi exit(0) de lan mo sau luon ra man hinh Dang nhap.
+            clearSavedCredentialsSync()
+            token = ""
+            username = ""
+            role = ""
+            activePublisher = ""
+            adminWantedPublisher = ""
+            telemetryByPublisher.removeAll()
+            isAuthenticated = false
+        }
 
         cameraPipeline?.stop()
         cameraPipeline = nil
