@@ -40,6 +40,9 @@ final class SessionStore: ObservableObject {
     }
     @Published var brightnessLevel: Double = 0
     @Published var filterLevel: Double = 45
+    @Published var sharpnessLevel: Double = 0
+    @Published var focusMode: String = "auto"
+    @Published var focusPosition: Double = 50
 
     private var token = ""
     private var publisherSessionId = ""
@@ -53,7 +56,10 @@ final class SessionStore: ObservableObject {
     private var standbyTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
-    private var sliderTask: Task<Void, Never>?
+    private var brightnessSliderTask: Task<Void, Never>?
+    private var filterSliderTask: Task<Void, Never>?
+    private var sharpnessSliderTask: Task<Void, Never>?
+    private var focusSliderTask: Task<Void, Never>?
 
     private let defaults = UserDefaults.standard
     private let kToken = "lv_ios_token"
@@ -470,6 +476,8 @@ final class SessionStore: ObservableObject {
             _ = try await liveRoom.localParticipant.setMicrophone(enabled: true)
 
             let pipeline = CameraBufferPipeline()
+            pipeline.setSharpness(Int(sharpnessLevel))
+            pipeline.setFocus(mode: focusMode, positionPercent: Int(focusPosition))
             cameraPipeline = pipeline
             let camStarted = await pipeline.start(position: cameraPosition, isCritical: thermalIsCritical)
             guard camStarted else {
@@ -515,6 +523,20 @@ final class SessionStore: ObservableObject {
     func switchPublisherCamera() {
         cameraPosition = (cameraPosition == .back) ? .front : .back
         cameraPipeline?.switchPosition(cameraPosition)
+    }
+
+    func applyLocalPublisherFocus(mode: String, positionPercent: Int? = nil) {
+        focusMode = mode
+        if let pos = positionPercent {
+            focusPosition = Double(max(0, min(100, pos)))
+        }
+        cameraPipeline?.setFocus(mode: mode, positionPercent: Int(focusPosition))
+    }
+
+    func applyLocalPublisherSharpness(_ level: Int) {
+        let clamped = max(0, min(100, level))
+        sharpnessLevel = Double(clamped)
+        cameraPipeline?.setSharpness(clamped)
     }
 
     private func evaluatePublisherStandby() {
@@ -706,18 +728,47 @@ final class SessionStore: ObservableObject {
     }
 
     func queueBrightness(_ level: Int) {
-        sliderTask?.cancel()
-        sliderTask = Task {
+        brightnessSliderTask?.cancel()
+        brightnessSliderTask = Task {
             try? await Task.sleep(nanoseconds: 70_000_000)
             if !Task.isCancelled { sendCommand("SET_BRIGHTNESS", details: ["brightness": level]) }
         }
     }
 
     func queueFilter(_ pct: Int) {
-        sliderTask?.cancel()
-        sliderTask = Task {
+        filterSliderTask?.cancel()
+        filterSliderTask = Task {
             try? await Task.sleep(nanoseconds: 70_000_000)
             if !Task.isCancelled { sendCommand("SET_IR_LEVEL", details: ["level": pct]) }
+        }
+    }
+
+    func queueSharpness(_ level: Int) {
+        sharpnessSliderTask?.cancel()
+        let clamped = max(0, min(100, level))
+        sharpnessSliderTask = Task {
+            try? await Task.sleep(nanoseconds: 70_000_000)
+            if !Task.isCancelled { sendCommand("SET_SHARPNESS", details: ["level": clamped]) }
+        }
+    }
+
+    func selectViewerFocusMode(_ mode: String) {
+        focusMode = mode
+        if mode == "manual" {
+            let pos = max(0, min(100, Int(focusPosition)))
+            sendCommand("SET_FOCUS", details: ["mode": "manual", "position": pos])
+        } else {
+            sendCommand("SET_FOCUS", details: ["mode": mode])
+        }
+    }
+
+    func queueViewerFocusPosition(_ pos: Int) {
+        focusMode = "manual"
+        let clamped = max(0, min(100, pos))
+        focusSliderTask?.cancel()
+        focusSliderTask = Task {
+            try? await Task.sleep(nanoseconds: 70_000_000)
+            if !Task.isCancelled { sendCommand("SET_FOCUS", details: ["mode": "manual", "position": clamped]) }
         }
     }
 
@@ -898,6 +949,23 @@ final class SessionStore: ObservableObject {
             let level = (obj["level"] as? NSNumber)?.intValue ?? 0
             cameraPipeline?.setIrLevel(level)
             statusText = "Bộ lọc hình ảnh: \(level)%"
+        case "SET_SHARPNESS":
+            let level = max(0, min(100, (obj["level"] as? NSNumber)?.intValue ?? 0))
+            sharpnessLevel = Double(level)
+            cameraPipeline?.setSharpness(level)
+            statusText = "Độ nét hình ảnh: \(level)%"
+        case "SET_FOCUS":
+            let mode = (obj["mode"] as? String) ?? "auto"
+            let pos = (obj["position"] as? NSNumber)?.intValue
+            focusMode = mode
+            if let pos { focusPosition = Double(max(0, min(100, pos))) }
+            cameraPipeline?.setFocus(mode: mode, positionPercent: pos)
+            switch mode {
+            case "near": statusText = "Lấy nét: Cự ly gần"
+            case "far": statusText = "Lấy nét: Cự ly xa"
+            case "manual": statusText = "Lấy nét tay: \(Int(focusPosition))%"
+            default: statusText = "Lấy nét: Tự động"
+            }
         case "FLASH":
             let enabled = (obj["enabled"] as? Bool) ?? false
             cameraPipeline?.setTorch(enabled: enabled)

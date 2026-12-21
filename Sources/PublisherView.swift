@@ -147,6 +147,64 @@ struct PublisherView: View {
                     .background(LVTheme.cardBg)
                     .cornerRadius(14)
                     .overlay(RoundedRectangle(cornerRadius: 14).stroke(LVTheme.cardStroke, lineWidth: 1))
+
+                    // Lay net & Do net (chinh tai cho hoac dieu khien tu xa qua Web/App Xem)
+                    VStack(alignment: .leading, spacing: 9) {
+                        Text("LẤY NÉT & ĐỘ NÉT HÌNH ẢNH")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(LVTheme.textMuted)
+                            .tracking(0.8)
+
+                        HStack(spacing: 6) {
+                            ForEach(["auto", "near", "far", "manual"], id: \.self) { mode in
+                                Button(Self.focusTitle(mode)) {
+                                    store.applyLocalPublisherFocus(mode: mode)
+                                }
+                                .font(.system(size: 12.5, weight: .bold))
+                                .frame(maxWidth: .infinity, minHeight: 34)
+                                .background(
+                                    Group {
+                                        if store.focusMode == mode { LVTheme.primaryGradient }
+                                        else { Color(hex: 0x162940) }
+                                    }
+                                )
+                                .foregroundColor(.white)
+                                .cornerRadius(9)
+                            }
+                        }
+
+                        if store.focusMode == "manual" {
+                            HStack(spacing: 8) {
+                                Text("◎").font(.system(size: 13)).foregroundColor(Color(hex: 0x8CD2FF)).frame(width: 20)
+                                Slider(value: $store.focusPosition, in: 0...100, step: 1)
+                                    .tint(LVTheme.primary)
+                                    .onChange(of: store.focusPosition) { newVal in
+                                        store.applyLocalPublisherFocus(mode: "manual", positionPercent: Int(newVal))
+                                    }
+                                Text("\(Int(store.focusPosition))%")
+                                    .font(.system(size: 11.5, weight: .bold).monospacedDigit())
+                                    .foregroundColor(Color(hex: 0x8CD2FF))
+                                    .frame(minWidth: 36)
+                            }
+                        }
+
+                        HStack(spacing: 8) {
+                            Text("◈").font(.system(size: 13)).foregroundColor(LVTheme.success).frame(width: 20)
+                            Slider(value: $store.sharpnessLevel, in: 0...100, step: 1)
+                                .tint(LVTheme.primary)
+                                .onChange(of: store.sharpnessLevel) { newVal in
+                                    store.applyLocalPublisherSharpness(Int(newVal))
+                                }
+                            Text("\(Int(store.sharpnessLevel))%")
+                                .font(.system(size: 11.5, weight: .bold).monospacedDigit())
+                                .foregroundColor(Color(hex: 0x8CD2FF))
+                                .frame(minWidth: 36)
+                        }
+                    }
+                    .padding(14)
+                    .background(LVTheme.cardBg)
+                    .cornerRadius(14)
+                    .overlay(RoundedRectangle(cornerRadius: 14).stroke(LVTheme.cardStroke, lineWidth: 1))
                 }
                 .padding(12)
             }
@@ -158,6 +216,15 @@ struct PublisherView: View {
         .sheet(isPresented: $showSettings) {
             SettingsSheetView()
                 .environmentObject(store)
+        }
+    }
+
+    private static func focusTitle(_ mode: String) -> String {
+        switch mode {
+        case "near": return "Gần"
+        case "far": return "Xa"
+        case "manual": return "Tay"
+        default: return "Auto"
         }
     }
 

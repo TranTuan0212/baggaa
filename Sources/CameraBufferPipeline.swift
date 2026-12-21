@@ -90,6 +90,9 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     private var desiredPosition: AVCaptureDevice.Position = .back
     private var brightness: Int = 0       // -100..+100
     private var irLevel: Int = 0          // 0..100
+    private var sharpness: Int = 0        // 0..100 (CISharpenLuminance + CIUnsharpMask GPU Metal)
+    private var focusModeSetting: String = "auto" // auto | near | far | manual
+    private var manualLensPosition: Float = 0.5   // 0.0 (gan nhat) .. 1.0 (xa nhat)
     private var minFrameIntervalSec: Double = 0.0
     private var lastFrameSentUptime: Double = 0
     private var isStandbyPaused = false
@@ -181,6 +184,60 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         paramLock.lock()
         irLevel = max(0, min(100, level))
         paramLock.unlock()
+    }
+
+    func setSharpness(_ level: Int) {
+        paramLock.lock()
+        sharpness = max(0, min(100, level))
+        paramLock.unlock()
+    }
+
+    func setFocus(mode: String, positionPercent: Int? = nil) {
+        let normalizedMode: String
+        switch mode {
+        case "near", "far", "manual": normalizedMode = mode
+        default: normalizedMode = "auto"
+        }
+        paramLock.lock()
+        focusModeSetting = normalizedMode
+        if let pct = positionPercent {
+            manualLensPosition = Float(max(0, min(100, pct))) / 100.0
+        }
+        let targetMode = focusModeSetting
+        let targetPos = manualLensPosition
+        paramLock.unlock()
+
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.applyFocusLocked(self.currentDevice, mode: targetMode, lensPos: targetPos)
+        }
+    }
+
+    private func applyFocusLocked(_ device: AVCaptureDevice?, mode: String, lensPos: Float) {
+        guard let device else { return }
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            if mode == "manual" {
+                if device.isLockingFocusWithCustomLensPositionSupported {
+                    let clamped = max(0.0, min(1.0, lensPos))
+                    device.setFocusModeLocked(lensPosition: clamped, completionHandler: nil)
+                }
+            } else {
+                if device.isAutoFocusRangeRestrictionSupported {
+                    switch mode {
+                    case "near": device.autoFocusRangeRestriction = .near
+                    case "far": device.autoFocusRangeRestriction = .far
+                    default: device.autoFocusRangeRestriction = .none
+                    }
+                }
+                if device.isFocusModeSupported(.continuousAutoFocus) {
+                    device.focusMode = .continuousAutoFocus
+                } else if device.isFocusModeSupported(.autoFocus) {
+                    device.focusMode = .autoFocus
+                }
+            }
+        } catch {}
     }
 
     func setTorch(enabled: Bool) {
@@ -375,6 +432,12 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
             }
         }
 
+        paramLock.lock()
+        let curFocusMode = focusModeSetting
+        let curLensPos = manualLensPosition
+        paramLock.unlock()
+        applyFocusLocked(device, mode: curFocusMode, lensPos: curLensPos)
+
         return true
     }
 
@@ -559,6 +622,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         let minInterval = minFrameIntervalSec
         let curBrightness = brightness
         let curIr = irLevel
+        let curSharpness = sharpness
         let shouldDrop = paused || (minInterval > 0 && (now - lastFrameSentUptime < minInterval))
         if !shouldDrop {
             lastFrameSentUptime = now
@@ -571,7 +635,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         if shouldDrop { return }
 
         let ts = VideoCapturer.createTimeStampNs()
-        if curBrightness == 0 && curIr == 0 {
+        if curBrightness == 0 && curIr == 0 && curSharpness == 0 {
             // Fast path zero-copy: KHONG cham GPU/CoreImage khi mac dinh!
             bufferCapturer.capture(srcBuffer, timeStampNs: ts, rotation: ._0)
         } else {
@@ -580,22 +644,52 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
             if let pool = ensureBgraPool(width: w, height: h) {
                 var outPb: CVPixelBuffer?
                 if CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &outPb) == kCVReturnSuccess,
-                   let dst = outPb,
-                   let filter = CIFilter(name: "CIColorControls") {
+                   let dst = outPb {
                     let ciInput = CIImage(cvPixelBuffer: srcBuffer)
-                    let normBright = Float(curBrightness) / 250.0
-                    let normContrast: Float = curIr > 0 ? Float(0.5 + Double(curIr) / 50.0) : 1.0
-                    let normSat: Float = curIr > 0 ? 0.0 : 1.0
-                    filter.setValue(ciInput, forKey: kCIInputImageKey)
-                    filter.setValue(normBright, forKey: kCIInputBrightnessKey)
-                    filter.setValue(normContrast, forKey: kCIInputContrastKey)
-                    filter.setValue(normSat, forKey: kCIInputSaturationKey)
-                    if let rendered = filter.outputImage {
-                        ciContext.render(rendered, to: dst)
-                        bufferCapturer.capture(dst, timeStampNs: ts, rotation: ._0)
-                    } else {
-                        bufferCapturer.capture(srcBuffer, timeStampNs: ts, rotation: ._0)
+                    let extent = ciInput.extent
+                    var working: CIImage = ciInput
+
+                    if curBrightness != 0 || curIr != 0,
+                       let colorFilter = CIFilter(name: "CIColorControls") {
+                        let normBright = Float(curBrightness) / 250.0
+                        let normContrast: Float = curIr > 0 ? Float(0.5 + Double(curIr) / 50.0) : 1.0
+                        let normSat: Float = curIr > 0 ? 0.0 : 1.0
+                        colorFilter.setValue(working, forKey: kCIInputImageKey)
+                        colorFilter.setValue(normBright, forKey: kCIInputBrightnessKey)
+                        colorFilter.setValue(normContrast, forKey: kCIInputContrastKey)
+                        colorFilter.setValue(normSat, forKey: kCIInputSaturationKey)
+                        if let outImg = colorFilter.outputImage {
+                            working = outImg
+                        }
                     }
+
+                    if curSharpness > 0 {
+                        // Lam net kenh do choi Y (CISharpenLuminance) — KHONG sinh nhieu hat mau, cuc hop cho hinh hong ngoai/don sac!
+                        if let sharpFilter = CIFilter(name: "CISharpenLuminance") {
+                            let sharpVal = Float(curSharpness) * 0.018
+                            let radiusVal = Float(1.4 + Double(curSharpness) * 0.012)
+                            sharpFilter.setValue(working, forKey: kCIInputImageKey)
+                            sharpFilter.setValue(sharpVal, forKey: kCIInputSharpnessKey)
+                            sharpFilter.setValue(radiusVal, forKey: kCIInputRadiusKey)
+                            if let outImg = sharpFilter.outputImage {
+                                working = outImg
+                            }
+                        }
+                        // Khi muc do net >= 35%, ghep them CIUnsharpMask nhe de tach ro canh vat the bi tan xa hong ngoai.
+                        if curSharpness >= 35, let unsharp = CIFilter(name: "CIUnsharpMask") {
+                            let intensity = Float(Double(curSharpness - 30) / 70.0 * 0.65)
+                            unsharp.setValue(working, forKey: kCIInputImageKey)
+                            unsharp.setValue(Float(1.8), forKey: kCIInputRadiusKey)
+                            unsharp.setValue(intensity, forKey: kCIInputIntensityKey)
+                            if let outImg = unsharp.outputImage {
+                                working = outImg
+                            }
+                        }
+                        working = working.cropped(to: extent)
+                    }
+
+                    ciContext.render(working, to: dst)
+                    bufferCapturer.capture(dst, timeStampNs: ts, rotation: ._0)
                 } else {
                     bufferCapturer.capture(srcBuffer, timeStampNs: ts, rotation: ._0)
                 }

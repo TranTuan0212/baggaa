@@ -296,6 +296,64 @@ struct ViewerView: View {
         .cornerRadius(10)
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(LVTheme.cardStroke, lineWidth: 1))
 
+        // Thanh keo 3: Do net hinh anh (◈ 0..100%)
+        HStack(spacing: 8) {
+            Text("◈").font(.system(size: 13)).foregroundColor(LVTheme.success).frame(width: 20)
+            Slider(value: $store.sharpnessLevel, in: 0...100, step: 1)
+                .tint(LVTheme.primary)
+                .onChange(of: store.sharpnessLevel) { newVal in
+                    store.queueSharpness(Int(newVal))
+                }
+            Text("\(Int(store.sharpnessLevel))%")
+                .font(.system(size: 11.5, weight: .bold).monospacedDigit())
+                .foregroundColor(Color(hex: 0x8CD2FF))
+                .frame(minWidth: 36)
+        }
+        .padding(.horizontal, 9)
+        .frame(height: 34)
+        .background(LVTheme.panelBg)
+        .cornerRadius(10)
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(LVTheme.cardStroke, lineWidth: 1))
+
+        // Che do lay net ong kinh: Auto / Gan / Xa / Tay (+ thanh tieu cu khi chon Tay)
+        HStack(spacing: 5) {
+            ForEach(["auto", "near", "far", "manual"], id: \.self) { mode in
+                Button(Self.focusTitle(mode)) {
+                    store.selectViewerFocusMode(mode)
+                }
+                .font(.system(size: 12, weight: .bold))
+                .frame(maxWidth: .infinity, minHeight: 32)
+                .background(
+                    Group {
+                        if store.focusMode == mode { LVTheme.primaryGradient }
+                        else { Color(hex: 0x162940) }
+                    }
+                )
+                .foregroundColor(.white)
+                .cornerRadius(9)
+            }
+        }
+
+        if store.focusMode == "manual" {
+            HStack(spacing: 8) {
+                Text("◎").font(.system(size: 13)).foregroundColor(Color(hex: 0x8CD2FF)).frame(width: 20)
+                Slider(value: $store.focusPosition, in: 0...100, step: 1)
+                    .tint(LVTheme.primary)
+                    .onChange(of: store.focusPosition) { newVal in
+                        store.queueViewerFocusPosition(Int(newVal))
+                    }
+                Text("\(Int(store.focusPosition))%")
+                    .font(.system(size: 11.5, weight: .bold).monospacedDigit())
+                    .foregroundColor(Color(hex: 0x8CD2FF))
+                    .frame(minWidth: 36)
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 34)
+            .background(LVTheme.panelBg)
+            .cornerRadius(10)
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(LVTheme.cardStroke, lineWidth: 1))
+        }
+
         // Danh sach kenh Admin (co loc nhanh + cuon muot)
         if store.role == "admin" {
             if store.adminAccounts.count > 3 {
@@ -354,6 +412,14 @@ struct ViewerView: View {
                     .overlay(RoundedRectangle(cornerRadius: 11).stroke(LVTheme.cardStroke, lineWidth: 1))
                 }
             }
+        }
+    }
+    private static func focusTitle(_ mode: String) -> String {
+        switch mode {
+        case "near": return "Gần"
+        case "far": return "Xa"
+        case "manual": return "Tay"
+        default: return "Auto"
         }
     }
 }
