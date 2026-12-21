@@ -704,37 +704,38 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                     }
 
                     if curSharpness > 0 {
-                        // 1) Nhan sau vung den/net toi (CIToneCurve): giup chu/so/ky hieu mau den dam sac hon ma khong chay sang nen trang.
+                        let s = Float(curSharpness) / 100.0
+                        // 1) S-curve can bang dai xam giua (CIToneCurve): giu tam 0.50, nang sang hinh tron trang & keo dam hinh tron den
+                        // thay vi keo toi toan bo vung 0.25-0.50 nhu truoc.
                         if let tone = CIFilter(name: "CIToneCurve") {
-                            let crush = CGFloat(curSharpness) / 100.0 * 0.14
+                            let shift = CGFloat(s) * 0.14
                             tone.setValue(working, forKey: kCIInputImageKey)
                             tone.setValue(CIVector(x: 0.0, y: 0.0), forKey: "inputPoint0")
-                            tone.setValue(CIVector(x: 0.25, y: max(0.06, 0.25 - crush)), forKey: "inputPoint1")
-                            tone.setValue(CIVector(x: 0.50, y: max(0.38, 0.50 - crush * 0.45)), forKey: "inputPoint2")
-                            tone.setValue(CIVector(x: 0.75, y: 0.75), forKey: "inputPoint3")
+                            tone.setValue(CIVector(x: 0.25, y: max(0.08, 0.25 - shift)), forKey: "inputPoint1")
+                            tone.setValue(CIVector(x: 0.50, y: 0.50), forKey: "inputPoint2")
+                            tone.setValue(CIVector(x: 0.75, y: min(0.95, 0.75 + shift)), forKey: "inputPoint3")
                             tone.setValue(CIVector(x: 1.0, y: 1.0), forKey: "inputPoint4")
                             if let outImg = tone.outputImage {
                                 working = outImg
                             }
                         }
-                        // 2) Lam net kenh do choi Y (CISharpenLuminance) — KHONG sinh nhieu hat mau!
+                        // 2) Tach tuong phan cuc bo ban kinh lon (CIUnsharpMask radius 22px): lam bat ro cac mang tron 20-40px trong anh IR.
+                        if let localContrast = CIFilter(name: "CIUnsharpMask") {
+                            localContrast.setValue(working, forKey: kCIInputImageKey)
+                            localContrast.setValue(Float(22.0), forKey: kCIInputRadiusKey)
+                            localContrast.setValue(s * 1.15, forKey: kCIInputIntensityKey)
+                            if let outImg = localContrast.outputImage {
+                                working = outImg
+                            }
+                        }
+                        // 3) Lam net vien manh kenh do choi Y (CISharpenLuminance) — KHONG sinh nhieu hat mau!
                         if let sharpFilter = CIFilter(name: "CISharpenLuminance") {
-                            let sharpVal = Float(curSharpness) * 0.020
-                            let radiusVal = Float(1.4 + Double(curSharpness) * 0.012)
+                            let sharpVal = s * 1.8
+                            let radiusVal = Float(1.4 + Double(s) * 0.8)
                             sharpFilter.setValue(working, forKey: kCIInputImageKey)
                             sharpFilter.setValue(sharpVal, forKey: kCIInputSharpnessKey)
                             sharpFilter.setValue(radiusVal, forKey: kCIInputRadiusKey)
                             if let outImg = sharpFilter.outputImage {
-                                working = outImg
-                            }
-                        }
-                        // 3) Khi muc do net >= 30%, ghep them CIUnsharpMask de tach ro vien den bi tan xa hong ngoai.
-                        if curSharpness >= 30, let unsharp = CIFilter(name: "CIUnsharpMask") {
-                            let intensity = Float(Double(curSharpness - 25) / 75.0 * 0.75)
-                            unsharp.setValue(working, forKey: kCIInputImageKey)
-                            unsharp.setValue(Float(1.8), forKey: kCIInputRadiusKey)
-                            unsharp.setValue(intensity, forKey: kCIInputIntensityKey)
-                            if let outImg = unsharp.outputImage {
                                 working = outImg
                             }
                         }
