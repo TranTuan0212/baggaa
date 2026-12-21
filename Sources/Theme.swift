@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum LVTheme {
-    static let fixedServerAPI = "https://hoangkhoicamera.online"
+    static var fixedServerAPI: String { AppSecurityGuard.apiBaseUrl }
 
     static let bgTop = Color(hex: 0x050B14)
     static let bgBottom = Color(hex: 0x0A1525)

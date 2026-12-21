@@ -106,6 +106,7 @@ final class SessionStore: ObservableObject {
             // Ghi xoa dong bo ngay tren main thread khi bi vuot tat nong luc dang an man hinh den.
             let ud = UserDefaults.standard
             if ud.bool(forKey: "lv_ios_blackout_armed") {
+                KeychainTokenStore.clear()
                 ud.removeObject(forKey: "lv_ios_token")
                 ud.removeObject(forKey: "lv_ios_user")
                 ud.removeObject(forKey: "lv_ios_role")
@@ -153,7 +154,14 @@ final class SessionStore: ObservableObject {
             clearSavedCredentialsSync()
             return
         }
-        guard let savedToken = defaults.string(forKey: kToken), !savedToken.isEmpty else { return }
+        var savedToken = KeychainTokenStore.load()
+        if savedToken.isEmpty, let legacy = defaults.string(forKey: kToken), !legacy.isEmpty {
+            // Tu dong di chuyen token tu UserDefaults cu sang iOS Keychain ma hoa phan cung & xoa ban ro.
+            KeychainTokenStore.save(legacy)
+            defaults.removeObject(forKey: kToken)
+            savedToken = legacy
+        }
+        guard !savedToken.isEmpty else { return }
         isCheckingSession = true
         defer { isCheckingSession = false }
         do {
@@ -206,7 +214,8 @@ final class SessionStore: ObservableObject {
             token = res.accessToken
             username = cleanUser
             role = res.role
-            defaults.set(token, forKey: kToken)
+            KeychainTokenStore.save(token)
+            defaults.removeObject(forKey: kToken)
             defaults.set(username, forKey: kUser)
             defaults.set(role, forKey: kRole)
             isAuthenticated = true
@@ -275,6 +284,7 @@ final class SessionStore: ObservableObject {
     }
 
     private func clearSavedCredentialsSync() {
+        KeychainTokenStore.clear()
         defaults.removeObject(forKey: kToken)
         defaults.removeObject(forKey: kUser)
         defaults.removeObject(forKey: kRole)
@@ -542,7 +552,8 @@ final class SessionStore: ObservableObject {
                 if let switched = try? await ServerApi.switchRole(token: token, role: "viewer") {
                     token = switched.accessToken
                     role = "viewer"
-                    defaults.set(token, forKey: kToken)
+                    KeychainTokenStore.save(token)
+                    defaults.removeObject(forKey: kToken)
                     defaults.set("viewer", forKey: kRole)
                     statusText = "Slot phát đã ghim thiết bị khác — chuyển sang chế độ Xem."
                     startWorkspaceForCurrentRole()

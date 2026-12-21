@@ -5,6 +5,10 @@ struct LiveViewApp: App {
     @StateObject private var store = SessionStore()
     @Environment(\.scenePhase) private var scenePhase
 
+    init() {
+        AppSecurityGuard.armRuntimeProtection()
+    }
+
     var body: some Scene {
         WindowGroup {
             Group {
