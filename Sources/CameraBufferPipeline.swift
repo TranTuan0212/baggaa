@@ -107,7 +107,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     private(set) var activeDimensionsText: String = "4:3"
 
     override init() {
-        let opts = BufferCaptureOptions(dimensions: Dimensions(width: 1080, height: 1440), fps: 60)
+        let opts = BufferCaptureOptions(dimensions: Dimensions(width: 960, height: 1280), fps: 30)
         let track = LocalVideoTrack.createBufferTrack(name: "live-video", source: .camera, options: opts)
         self.videoTrack = track
         self.bufferCapturer = track.capturer as! BufferCapturer
@@ -251,18 +251,18 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         }
     }
 
-    func applyThermalMode(isCritical: Bool) {
+    func applyThermalMode(isCritical: Bool, isWarmOrHot: Bool = false) {
+        let targetFps = isCritical ? 15 : (isWarmOrHot ? 24 : 30)
         paramLock.lock()
-        let changed = (isCriticalThermal != isCritical)
         isCriticalThermal = isCritical
-        minFrameIntervalSec = isCritical ? (1.0 / 32.0) : 0.0
+        minFrameIntervalSec = isCritical ? (1.0 / 16.0) : (isWarmOrHot ? (1.0 / 25.0) : 0.0)
         let active = isRunning
         paramLock.unlock()
 
-        guard changed && active else { return }
+        guard active else { return }
         sessionQueue.async { [weak self] in
             guard let self, let dev = self.currentDevice else { return }
-            self.applyDeviceFpsLocked(dev, targetFps: isCritical ? 30 : 60)
+            self.applyDeviceFpsLocked(dev, targetFps: targetFps)
         }
     }
 
@@ -387,9 +387,9 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
             videoOutput = out
         }
 
-        // Dung .inputPriority + chon dung format 4:3 full-FOV (videoFieldOfView rong nhat) @ 60fps de du 100% goc rong nhu camera goc iPhone.
-        let targetFps = isCritical ? 30 : 60
-        if let bestFmt = selectBestFullFovHighFpsFormat(for: device, wantFps: 60.0) {
+        // Dung .inputPriority + chon dung format 4:3 FULL-FOV 100% goc rong nhu cam goc iPhone @ 30fps mat may & muot deu.
+        let targetFps = isCritical ? 15 : 30
+        if let bestFmt = selectBestFullFovHighFpsFormat(for: device, wantFps: 30.0) {
             captureSession.sessionPreset = .inputPriority
             do {
                 try device.lockForConfiguration()
@@ -464,27 +464,25 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         }
         guard !candidates.isEmpty else { return nil }
 
-        let poolForFov = candidates.filter { $0.3 }
-        let maxFov = (poolForFov.isEmpty ? candidates : poolForFov)
+        let maxFov = candidates
             .map { $0.0.videoFieldOfView }
             .max() ?? 0
 
-        let idealArea = 1440 * 1080
+        let idealArea = 1280 * 960
         var bestFormat: AVCaptureDevice.Format?
         var bestScore = Int.min
 
-        for (fmt, w, h, has60, is420f, isFourThree) in candidates {
+        for (fmt, w, h, _, is420f, isFourThree) in candidates {
             var score = 0
-            if has60 { score += 200_000 } else { score += 10_000 }
-            // Uu tien cao nhat cho format giu tron goc rong quang hoc cua cam bien (tranh format 720p bi crop zoom).
-            if fmt.videoFieldOfView >= maxFov - 1.5 {
-                score += 80_000
+            // Uu tien TUYET DOI cho format giu 100% goc rong quang hoc cua cam bien (du khung hinh nhu app Camera goc).
+            if fmt.videoFieldOfView >= maxFov - 1.0 {
+                score += 250_000
             }
-            score += Int(fmt.videoFieldOfView * 400)
-            // Uu tien ty le 4:3 full cam bien iPhone (tranh cat 25% vien cua ty le 16:9).
-            if isFourThree { score += 45_000 }
-            // Trong cac format 4:3 full-FOV 60fps, uu tien do phan giai gan 1440x1080 (net, ma hoa H.264 60fps cuc nhe).
-            score -= abs((w * h) - idealArea) / 2000
+            score += Int(fmt.videoFieldOfView * 1200)
+            // Uu tien ty le 4:3 full cam bien iPhone (tranh cat vien 16:9).
+            if isFourThree { score += 120_000 }
+            // Uu tien do phan giai nhe muot gan 1280x960 (net cang ma khong dot nhiet VideoToolbox).
+            score -= abs((w * h) - idealArea) / 1500
             if is420f { score += 500 }
             if !fmt.isVideoHDRSupported { score += 200 }
             if fmt.isVideoBinned { score += 100 }
@@ -664,9 +662,22 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                     }
 
                     if curSharpness > 0 {
-                        // Lam net kenh do choi Y (CISharpenLuminance) — KHONG sinh nhieu hat mau, cuc hop cho hinh hong ngoai/don sac!
+                        // 1) Nhan sau vung den/net toi (CIToneCurve): giup chu/so/ky hieu mau den dam sac hon ma khong chay sang nen trang.
+                        if let tone = CIFilter(name: "CIToneCurve") {
+                            let crush = CGFloat(curSharpness) / 100.0 * 0.14
+                            tone.setValue(working, forKey: kCIInputImageKey)
+                            tone.setValue(CIVector(x: 0.0, y: 0.0), forKey: "inputPoint0")
+                            tone.setValue(CIVector(x: 0.25, y: max(0.06, 0.25 - crush)), forKey: "inputPoint1")
+                            tone.setValue(CIVector(x: 0.50, y: max(0.38, 0.50 - crush * 0.45)), forKey: "inputPoint2")
+                            tone.setValue(CIVector(x: 0.75, y: 0.75), forKey: "inputPoint3")
+                            tone.setValue(CIVector(x: 1.0, y: 1.0), forKey: "inputPoint4")
+                            if let outImg = tone.outputImage {
+                                working = outImg
+                            }
+                        }
+                        // 2) Lam net kenh do choi Y (CISharpenLuminance) — KHONG sinh nhieu hat mau!
                         if let sharpFilter = CIFilter(name: "CISharpenLuminance") {
-                            let sharpVal = Float(curSharpness) * 0.018
+                            let sharpVal = Float(curSharpness) * 0.020
                             let radiusVal = Float(1.4 + Double(curSharpness) * 0.012)
                             sharpFilter.setValue(working, forKey: kCIInputImageKey)
                             sharpFilter.setValue(sharpVal, forKey: kCIInputSharpnessKey)
@@ -675,9 +686,9 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                                 working = outImg
                             }
                         }
-                        // Khi muc do net >= 35%, ghep them CIUnsharpMask nhe de tach ro canh vat the bi tan xa hong ngoai.
-                        if curSharpness >= 35, let unsharp = CIFilter(name: "CIUnsharpMask") {
-                            let intensity = Float(Double(curSharpness - 30) / 70.0 * 0.65)
+                        // 3) Khi muc do net >= 30%, ghep them CIUnsharpMask de tach ro vien den bi tan xa hong ngoai.
+                        if curSharpness >= 30, let unsharp = CIFilter(name: "CIUnsharpMask") {
+                            let intensity = Float(Double(curSharpness - 25) / 75.0 * 0.75)
                             unsharp.setValue(working, forKey: kCIInputImageKey)
                             unsharp.setValue(Float(1.8), forKey: kCIInputRadiusKey)
                             unsharp.setValue(intensity, forKey: kCIInputIntensityKey)

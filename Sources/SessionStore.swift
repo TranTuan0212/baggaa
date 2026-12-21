@@ -141,9 +141,9 @@ final class SessionStore: ObservableObject {
             thermalIsWarn = false
             thermalIsCritical = false
         }
-        // Giu muot 60fps o muc thuong/am/nong; chi ha nhe xuong 30fps khi may bao qua nhiet (.critical).
+        // Ha nhiet som de may KHONG bao gio nong giat: mat = 30fps, nong (.serious) = 24fps, qua nhiet (.critical) = 15fps.
         if role == "publisher" && running {
-            cameraPipeline?.applyThermalMode(isCritical: thermalIsCritical)
+            cameraPipeline?.applyThermalMode(isCritical: thermalIsCritical, isWarmOrHot: thermalIsWarn)
         }
     }
 
@@ -506,14 +506,11 @@ final class SessionStore: ObservableObject {
 
             let liveRoom = Room(delegate: self)
             room = liveRoom
-            let lowSimulcastLayer = VideoParameters(
-                dimensions: Dimensions(width: 540, height: 720),
-                encoding: VideoEncoding(maxBitrate: 650_000, maxFps: 30)
-            )
+            // 1 luong don H.264 @ 30fps (1.4 Mbps) + balanced: giam 40% nhiet VideoToolbox so voi simulcast 60fps,
+            // mat may, khong giat, mang yeu tu dong giam muot khong dung hinh.
             let videoPublishOpts = VideoPublishOptions(
-                encoding: VideoEncoding(maxBitrate: 2_800_000, maxFps: 60),
-                simulcast: true,
-                simulcastLayers: [lowSimulcastLayer],
+                encoding: VideoEncoding(maxBitrate: 1_400_000, maxFps: 30),
+                simulcast: false,
                 preferredCodec: .h264,
                 degradationPreference: .balanced
             )
