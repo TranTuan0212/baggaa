@@ -129,10 +129,12 @@ int lv_sec_check_integrity(const char *runtime_bundle_id) {
         }
     }
 
-    /* 3) Verify Bundle Identifier matches com.liveview.stream */
+    /* 3) Verify Bundle Identifier starts with com.liveview.stream (ho tro ca TrollStore lan Sideloadly/AltStore noi duoi TeamID) */
     char expected_pkg[32];
     lv_decode_xor(K_PKG, sizeof(K_PKG), 0x71, expected_pkg, sizeof(expected_pkg));
-    if (!runtime_bundle_id || strcmp(runtime_bundle_id, expected_pkg) != 0) {
+    size_t exp_len = strlen(expected_pkg);
+    if (!runtime_bundle_id || strncmp(runtime_bundle_id, expected_pkg, exp_len) != 0 ||
+        (runtime_bundle_id[exp_len] != '\0' && runtime_bundle_id[exp_len] != '.')) {
         flags |= 4;
     }
 
@@ -165,14 +167,17 @@ int lv_sec_sign_hmac(
 ) {
     if (!method || !path || !ts || !nonce || !device_id || !bundle_id || !out_hex) return 0;
 
-    /* 1) Derive key = SHA256(M1 + M2 + ":ios:" + runtime_bundle_id) */
-    char m1[40], m2[40], key_material[192];
+    /* 1) Derive key = SHA256(M1 + M2 + ":ios:" + canonical_pkg) de tuong thich Sideloadly/AltStore noi duoi TeamID */
+    char m1[40], m2[40], canon_pkg[32], key_material[192];
     lv_decode_xor(K_M1, sizeof(K_M1), 0x3D, m1, sizeof(m1));
     lv_decode_xor(K_M2, sizeof(K_M2), 0xC9, m2, sizeof(m2));
-    int km_len = snprintf(key_material, sizeof(key_material), "%s%s:ios:%s", m1, m2, bundle_id);
+    lv_decode_xor(K_PKG, sizeof(K_PKG), 0x71, canon_pkg, sizeof(canon_pkg));
+    (void)bundle_id;
+    int km_len = snprintf(key_material, sizeof(key_material), "%s%s:ios:%s", m1, m2, canon_pkg);
     if (km_len <= 0 || (size_t)km_len >= sizeof(key_material)) {
         lv_zero(m1, sizeof(m1));
         lv_zero(m2, sizeof(m2));
+        lv_zero(canon_pkg, sizeof(canon_pkg));
         lv_zero(key_material, sizeof(key_material));
         return 0;
     }
@@ -181,6 +186,7 @@ int lv_sec_sign_hmac(
     CC_SHA256(key_material, (CC_LONG)km_len, derived_key);
     lv_zero(m1, sizeof(m1));
     lv_zero(m2, sizeof(m2));
+    lv_zero(canon_pkg, sizeof(canon_pkg));
     lv_zero(key_material, sizeof(key_material));
 
     /* 2) Compute body SHA-256 hex */
