@@ -506,11 +506,16 @@ final class SessionStore: ObservableObject {
 
             let liveRoom = Room(delegate: self)
             room = liveRoom
+            let lowSimulcastLayer = VideoParameters(
+                dimensions: Dimensions(width: 540, height: 720),
+                encoding: VideoEncoding(maxBitrate: 650_000, maxFps: 30)
+            )
             let videoPublishOpts = VideoPublishOptions(
-                encoding: VideoEncoding(maxBitrate: 3_000_000, maxFps: 60),
-                simulcast: false,
+                encoding: VideoEncoding(maxBitrate: 2_800_000, maxFps: 60),
+                simulcast: true,
+                simulcastLayers: [lowSimulcastLayer],
                 preferredCodec: .h264,
-                degradationPreference: .maintainFramerate
+                degradationPreference: .balanced
             )
             let roomOptions = RoomOptions(
                 defaultAudioCaptureOptions: AudioCaptureOptions(
@@ -521,8 +526,10 @@ final class SessionStore: ObservableObject {
                 defaultVideoPublishOptions: videoPublishOpts,
                 defaultAudioPublishOptions: AudioPublishOptions(
                     encoding: .presetSpeech,
-                    dtx: false
+                    dtx: false,
+                    red: true
                 ),
+                dynacast: true,
                 suspendLocalVideoTracksInBackground: false
             )
             try await liveRoom.connect(url: claim.url, token: claim.token, roomOptions: roomOptions)
