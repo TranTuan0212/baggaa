@@ -526,8 +526,7 @@ final class SessionStore: ObservableObject {
                 defaultVideoPublishOptions: videoPublishOpts,
                 defaultAudioPublishOptions: AudioPublishOptions(
                     encoding: .presetSpeech,
-                    dtx: false,
-                    red: true
+                    dtx: false
                 ),
                 dynacast: true,
                 suspendLocalVideoTracksInBackground: false
