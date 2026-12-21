@@ -107,7 +107,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     private(set) var activeDimensionsText: String = "4:3"
 
     override init() {
-        let opts = BufferCaptureOptions(dimensions: Dimensions(width: 960, height: 1280), fps: 30)
+        let opts = BufferCaptureOptions(dimensions: Dimensions(width: 1080, height: 1440), fps: 30)
         let track = LocalVideoTrack.createBufferTrack(name: "live-video", source: .camera, options: opts)
         self.videoTrack = track
         self.bufferCapturer = track.capturer as! BufferCapturer
@@ -464,24 +464,26 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         }
         guard !candidates.isEmpty else { return nil }
 
-        let maxFov = candidates
+        // Loc cung dinh dang 4:3 truoc khi tinh maxFov de dinh dang 16:9 KHONG bao gio cuop diem gay cat 25% tren/duoi.
+        let fourThreePool = candidates.filter { $0.5 }
+        let effectivePool = fourThreePool.isEmpty ? candidates : fourThreePool
+        let maxFov = effectivePool
             .map { $0.0.videoFieldOfView }
             .max() ?? 0
 
-        let idealArea = 1280 * 960
+        let idealArea = 1440 * 1080
         var bestFormat: AVCaptureDevice.Format?
         var bestScore = Int.min
 
-        for (fmt, w, h, _, is420f, isFourThree) in candidates {
+        for (fmt, w, h, _, is420f, isFourThree) in effectivePool {
             var score = 0
-            // Uu tien TUYET DOI cho format giu 100% goc rong quang hoc cua cam bien (du khung hinh nhu app Camera goc).
+            // Uu tien TUYET DOI cho format 4:3 giu 100% goc rong quang hoc cua cam bien (du khung hinh nhu app Camera goc).
             if fmt.videoFieldOfView >= maxFov - 1.0 {
                 score += 250_000
             }
             score += Int(fmt.videoFieldOfView * 1200)
-            // Uu tien ty le 4:3 full cam bien iPhone (tranh cat vien 16:9).
             if isFourThree { score += 120_000 }
-            // Uu tien do phan giai nhe muot gan 1280x960 (net cang ma khong dot nhiet VideoToolbox).
+            // Uu tien do phan giai gan 1440x1080 (khop 100% BufferCaptureOptions 1080x1440, khong bi WebRTC crop).
             score -= abs((w * h) - idealArea) / 1500
             if is420f { score += 500 }
             if !fmt.isVideoHDRSupported { score += 200 }
