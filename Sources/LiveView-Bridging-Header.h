@@ -19,4 +19,17 @@ int lv_sec_sign_hmac(
     char *out_hex
 );
 
+typedef struct LvIrWorkspace LvIrWorkspace;
+LvIrWorkspace *lv_ir_ws_create(void);
+void lv_ir_ws_destroy(LvIrWorkspace *ws);
+void lv_ir_process_nv12(
+    LvIrWorkspace *ws,
+    const uint8_t *src_y, int src_y_stride,
+    const uint8_t *src_uv, int src_uv_stride,
+    uint8_t *dst_y, int dst_y_stride,
+    uint8_t *dst_uv, int dst_uv_stride,
+    int width, int height,
+    int brightness, int ir_level, int sharpness
+);
+
 #endif
