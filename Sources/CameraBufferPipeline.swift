@@ -717,13 +717,29 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                     if curBrightness != 0 || curIr != 0,
                        let colorFilter = CIFilter(name: "CIColorControls") {
                         let normBright = Float(curBrightness) / 250.0
-                        let normContrast: Float = curIr > 0 ? Float(0.5 + Double(curIr) / 50.0) : 1.0
+                        // Chi giu khong mau & chinh sang o CIColorControls (KHONG nhan contrast tuyen tinh gay den kit vung xa).
+                        let normContrast: Float = (curIr > 0 && curIr < 25) ? Float(0.5 + Double(curIr) / 50.0) : 1.0
                         let normSat: Float = curIr > 0 ? 0.0 : 1.0
                         colorFilter.setValue(working, forKey: kCIInputImageKey)
                         colorFilter.setValue(normBright, forKey: kCIInputBrightnessKey)
                         colorFilter.setValue(normContrast, forKey: kCIInputContrastKey)
                         colorFilter.setValue(normSat, forKey: kCIInputSaturationKey)
                         if let outImg = colorFilter.outputImage {
+                            working = outImg
+                        }
+                    }
+
+                    // Dual-band IR curve (Shadow-Lift + Highlight Separation): keo Loc len 70-85% van thay ro vung toi o xa,
+                    // dong thoi keo gian manh vung sang 0.50..0.75 de tach bach cac hinh tron nhat o gan.
+                    if curIr >= 25, let irCurve = CIFilter(name: "CIToneCurve") {
+                        let irT = CGFloat(min(100, max(0, curIr))) / 100.0
+                        irCurve.setValue(working, forKey: kCIInputImageKey)
+                        irCurve.setValue(CIVector(x: 0.0, y: 0.0), forKey: "inputPoint0")
+                        irCurve.setValue(CIVector(x: 0.25, y: 0.25 - 0.03 * irT), forKey: "inputPoint1")
+                        irCurve.setValue(CIVector(x: 0.50, y: 0.50 - 0.07 * irT), forKey: "inputPoint2")
+                        irCurve.setValue(CIVector(x: 0.75, y: 0.75 + 0.13 * irT), forKey: "inputPoint3")
+                        irCurve.setValue(CIVector(x: 1.0, y: 1.0), forKey: "inputPoint4")
+                        if let outImg = irCurve.outputImage {
                             working = outImg
                         }
                     }
