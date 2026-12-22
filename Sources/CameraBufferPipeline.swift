@@ -107,11 +107,16 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     private(set) var activeFps: Int = 60
     private(set) var activeDimensionsText: String = "4:3"
 
-    override init() {
+    init(initialFps: Int = 60) {
+        let norm = Self.normalizeFps(initialFps)
+        let outFps = (norm <= 30) ? 30 : 60
+        self.preferredFps = norm
+        self.currentSensorFps = norm
+        self.activeFps = norm
         // Khong cho AVCaptureSession chiem/ghi de AVAudioSession cua LiveKit mic khi doi FPS hay doi camera (tranh cam tieng!).
         captureSession.automaticallyConfiguresApplicationAudioSession = false
-        // Dong bo BufferCaptureOptions dung 1280x720 (cung dinh dang nhe muot cho ca 30/60/120fps, lot gon H.264 Level 4.0).
-        let opts = BufferCaptureOptions(dimensions: Dimensions(width: 1280, height: 720), fps: 60)
+        // Dat dung fps dau ra (30 hoac 60) khop 1:1 voi VideoToolbox ExpectedFrameRate de KHONG bi bop bitrate xuong 41k/5fps.
+        let opts = BufferCaptureOptions(dimensions: Dimensions(width: 1280, height: 720), fps: outFps)
         let track = LocalVideoTrack.createBufferTrack(name: "live-video", source: .camera, options: opts)
         self.videoTrack = track
         self.bufferCapturer = track.capturer as! BufferCapturer

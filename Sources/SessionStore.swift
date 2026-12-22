@@ -51,6 +51,8 @@ final class SessionStore: ObservableObject {
     private var handledCommandIds = Set<String>()
     private var room: Room?
     private var cameraPipeline: CameraBufferPipeline?
+    private var publishedVideoTrack: LocalTrackPublication?
+    private var fpsSwitchTask: Task<Void, Never>?
     private let haptics = HapticFeedbackPlayer()
     private var userStoppedManually = false
     private var heartbeatTask: Task<Void, Never>?
@@ -402,6 +404,8 @@ final class SessionStore: ObservableObject {
             isAuthenticated = false
         }
 
+        fpsSwitchTask?.cancel(); fpsSwitchTask = nil
+        publishedVideoTrack = nil
         cameraPipeline?.stop()
         cameraPipeline = nil
 
@@ -486,6 +490,18 @@ final class SessionStore: ObservableObject {
         }
     }
 
+    private func makeVideoPublishOptions(for fps: Int) -> VideoPublishOptions {
+        let outFps = (fps <= 40) ? 30 : 60
+        let maxBitrate = (outFps <= 30) ? 2_400_000 : 3_500_000
+        // Khop 1:1 maxFps (30 hoac 60) voi VideoToolbox ExpectedFrameRate -> tranh vong xoan tut 41k/5fps khi chay 30fps.
+        return VideoPublishOptions(
+            encoding: VideoEncoding(maxBitrate: maxBitrate, maxFps: outFps),
+            simulcast: false,
+            preferredCodec: .h264,
+            degradationPreference: .balanced
+        )
+    }
+
     func startPublisher() async {
         userStoppedManually = false
         reconnectTask?.cancel(); reconnectTask = nil
@@ -513,13 +529,7 @@ final class SessionStore: ObservableObject {
 
             let liveRoom = Room(delegate: self)
             room = liveRoom
-            // 1 luong don H.264 @ 1280x720 Zero-Copy (3.5 Mbps) + .balanced: giu muot FPS ke ca khi fallback TCP, giu tron am thanh.
-            let videoPublishOpts = VideoPublishOptions(
-                encoding: VideoEncoding(maxBitrate: 3_500_000, maxFps: 60),
-                simulcast: false,
-                preferredCodec: .h264,
-                degradationPreference: .balanced
-            )
+            let videoPublishOpts = makeVideoPublishOptions(for: targetFps)
             let roomOptions = RoomOptions(
                 defaultAudioCaptureOptions: AudioCaptureOptions(
                     echoCancellation: false,
@@ -537,8 +547,8 @@ final class SessionStore: ObservableObject {
             try await liveRoom.connect(url: claim.url, token: claim.token, roomOptions: roomOptions)
             _ = try await liveRoom.localParticipant.setMicrophone(enabled: true)
 
-            let pipeline = CameraBufferPipeline()
-            pipeline.setTargetFps(targetFps)
+            let pipeline = CameraBufferPipeline(initialFps: targetFps)
+            pipeline.setBrightness(Int(brightnessLevel))
             pipeline.setSharpness(Int(sharpnessLevel))
             pipeline.setFocus(mode: focusMode, positionPercent: Int(focusPosition))
             cameraPipeline = pipeline
@@ -547,7 +557,7 @@ final class SessionStore: ObservableObject {
                 throw NSError(domain: "LiveView", code: -1, userInfo: [NSLocalizedDescriptionKey: "Không khởi động được camera thiết bị"])
             }
             usingExternalCamera = pipeline.usingExternalCamera
-            _ = try await liveRoom.localParticipant.publish(
+            publishedVideoTrack = try await liveRoom.localParticipant.publish(
                 videoTrack: pipeline.videoTrack,
                 options: videoPublishOpts
             )
@@ -604,10 +614,58 @@ final class SessionStore: ObservableObject {
     }
 
     func applyLocalPublisherFps(_ fps: Int) {
-        let normalized = (fps >= 100) ? 120 : ((fps <= 40) ? 30 : 60)
+        switchPublisherFps(fps)
+    }
+
+    private func switchPublisherFps(_ rawFps: Int) {
+        let normalized = (rawFps >= 100) ? 120 : ((rawFps <= 40) ? 30 : 60)
+        let oldOutFps = (targetFps <= 40) ? 30 : 60
+        let newOutFps = (normalized <= 40) ? 30 : 60
         targetFps = normalized
-        cameraPipeline?.setTargetFps(normalized)
         statusText = "Tốc độ khung hình: \(normalized) fps"
+
+        guard role == "publisher", running, let liveRoom = room else { return }
+        if oldOutFps == newOutFps {
+            // Chuyen 60 <-> 120 (cung dau ra 60fps) -> doi tai cho khong can republish.
+            cameraPipeline?.setTargetFps(normalized)
+            return
+        }
+
+        // Chuyen giua 30 <-> 60/120: republish rieng track video (~0.3s, khong ngat mic) de VideoToolbox khoi tao dung maxFps 30 hoac 60.
+        fpsSwitchTask?.cancel()
+        fpsSwitchTask = Task { [weak self] in
+            guard let self else { return }
+            if let oldPub = self.publishedVideoTrack {
+                self.publishedVideoTrack = nil
+                try? await liveRoom.localParticipant.unpublish(publication: oldPub)
+            }
+            self.cameraPipeline?.stop()
+            self.cameraPipeline = nil
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard !Task.isCancelled, self.running, self.role == "publisher", self.room === liveRoom else { return }
+
+            let newPipeline = CameraBufferPipeline(initialFps: normalized)
+            newPipeline.setBrightness(Int(self.brightnessLevel))
+            newPipeline.setSharpness(Int(self.sharpnessLevel))
+            newPipeline.setFocus(mode: self.focusMode, positionPercent: Int(self.focusPosition))
+            self.cameraPipeline = newPipeline
+            let ok = await newPipeline.start(
+                position: self.cameraPosition,
+                isCritical: self.thermalIsCritical,
+                isWarmOrHot: self.thermalIsWarn,
+                isFair: self.thermalIsFair
+            )
+            guard ok, !Task.isCancelled, self.running, self.room === liveRoom else { return }
+            if self.standbyPaused {
+                newPipeline.pauseForStandby()
+            }
+            let opts = self.makeVideoPublishOptions(for: normalized)
+            self.publishedVideoTrack = try? await liveRoom.localParticipant.publish(
+                videoTrack: newPipeline.videoTrack,
+                options: opts
+            )
+            self.statusText = "Tốc độ khung hình: \(normalized) fps (\(newPipeline.activeDimensionsText))"
+        }
     }
 
     private func evaluatePublisherStandby() {
@@ -867,6 +925,8 @@ final class SessionStore: ObservableObject {
     }
 
     private func disconnectRoomOnly() async {
+        fpsSwitchTask?.cancel(); fpsSwitchTask = nil
+        publishedVideoTrack = nil
         cameraPipeline?.stop()
         cameraPipeline = nil
         if let active = room {
@@ -1020,6 +1080,7 @@ final class SessionStore: ObservableObject {
             statusText = "Đã nhận R4 (4 nhịp)"
         case "SET_BRIGHTNESS":
             let level = (obj["brightness"] as? NSNumber)?.intValue ?? 0
+            brightnessLevel = Double(max(-100, min(100, level)))
             cameraPipeline?.setBrightness(level)
             statusText = "Độ sáng khung hình: \(level)"
         case "SET_IR_LEVEL":
@@ -1033,10 +1094,7 @@ final class SessionStore: ObservableObject {
             statusText = "Độ nét hình ảnh: \(level)%"
         case "SET_FPS":
             let raw = (obj["fps"] as? NSNumber)?.intValue ?? 60
-            let fps = (raw >= 100) ? 120 : ((raw <= 40) ? 30 : 60)
-            targetFps = fps
-            cameraPipeline?.setTargetFps(fps)
-            statusText = "Tốc độ khung hình: \(fps) fps"
+            switchPublisherFps(raw)
         case "SET_FOCUS":
             let mode = (obj["mode"] as? String) ?? "auto"
             let pos = (obj["position"] as? NSNumber)?.intValue
