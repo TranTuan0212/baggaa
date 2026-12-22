@@ -90,9 +90,10 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     private var irWorkspace: OpaquePointer? = lv_ir_ws_create()
 
     private var desiredPosition: AVCaptureDevice.Position = .back
-    private var brightness: Int = 0       // -100..+100
-    private var irLevel: Int = 0          // 0..100
-    private var sharpness: Int = 0        // 0..100 (CISharpenLuminance + CIUnsharpMask GPU Metal)
+    private var brightness: Int = 0       // -100..+100 (map thang vao EV phan cung cam bien iPhone)
+    private var irLevel: Int = 0          // 0..100 (HDR Shadow-Lift + don sac IR)
+    private var sharpness: Int = 0        // 0..100 (Natural 3-Scale Crisp Clarity NV12 C core)
+    private var hardwareExposureBiasActive = false
     private var focusModeSetting: String = "auto" // auto | near | far | manual
     private var manualLensPosition: Float = 0.5   // 0.0 (gan nhat) .. 1.0 (xa nhat)
     private var minFrameIntervalSec: Double = 0.0
@@ -181,9 +182,38 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     }
 
     func setBrightness(_ level: Int) {
+        let clamped = max(-100, min(100, level))
         paramLock.lock()
-        brightness = max(-100, min(100, level))
+        brightness = clamped
         paramLock.unlock()
+
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            let appliedHw = self.applyExposureBiasLocked(self.currentDevice, brightnessLevel: clamped)
+            self.paramLock.lock()
+            self.hardwareExposureBiasActive = appliedHw
+            self.paramLock.unlock()
+        }
+    }
+
+    private func applyExposureBiasLocked(_ device: AVCaptureDevice?, brightnessLevel: Int) -> Bool {
+        guard let device, !usingExternalCamera, device.isExposureModeSupported(.continuousAutoExposure) else {
+            return false
+        }
+        let minBias = device.minExposureTargetBias
+        let maxBias = device.maxExposureTargetBias
+        guard maxBias > minBias else { return false }
+        let rawEv = (Float(brightnessLevel) / 100.0) * 2.0
+        let clampedEv = max(minBias, min(maxBias, rawEv))
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            device.exposureMode = .continuousAutoExposure
+            device.setExposureTargetBias(clampedEv, completionHandler: nil)
+            return true
+        } catch {
+            return false
+        }
     }
 
     func setIrLevel(_ level: Int) {
@@ -224,6 +254,10 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         do {
             try device.lockForConfiguration()
             defer { device.unlockForConfiguration() }
+            if device.isSmoothAutoFocusSupported {
+                // Bat net nhanh tuc thi thay vi keo net cham kieu quay phim.
+                device.isSmoothAutoFocusEnabled = false
+            }
             if mode == "manual" {
                 if device.isLockingFocusWithCustomLensPositionSupported {
                     let clamped = max(0.0, min(1.0, lensPos))
@@ -406,9 +440,17 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                 device.activeFormat = bestFmt
                 device.videoZoomFactor = 1.0
                 if bestFmt.isVideoHDRSupported {
+                    // Bat Apple Hardware Video HDR 8-bit ngay tren ISP: sang ro xung quanh ma KHONG chay trang day dia.
                     device.automaticallyAdjustsVideoHDREnabled = false
-                    device.isVideoHDREnabled = false
+                    device.isVideoHDREnabled = true
                 }
+                if device.isLowLightBoostSupported {
+                    device.automaticallyEnablesLowLightBoostWhenAvailable = true
+                }
+                if device.isSmoothAutoFocusSupported {
+                    device.isSmoothAutoFocusEnabled = false
+                }
+                device.isSubjectAreaChangeMonitoringEnabled = true
                 if let (duration, applied) = bestFrameDuration(for: bestFmt, desiredFps: Double(targetFps)) {
                     device.activeVideoMinFrameDuration = duration
                     device.activeVideoMaxFrameDuration = duration
@@ -446,8 +488,13 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         paramLock.lock()
         let curFocusMode = focusModeSetting
         let curLensPos = manualLensPosition
+        let curBright = brightness
         paramLock.unlock()
         applyFocusLocked(device, mode: curFocusMode, lensPos: curLensPos)
+        let appliedHwEv = applyExposureBiasLocked(device, brightnessLevel: curBright)
+        paramLock.lock()
+        hardwareExposureBiasActive = appliedHwEv
+        paramLock.unlock()
 
         return true
     }
@@ -529,8 +576,9 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
             if isFourThree { score += 45_000 }
             score -= abs((w * h) - idealArea) / 2000
             if is420f { score += 500 }
-            if !fmt.isVideoHDRSupported { score += 200 }
-            if fmt.isVideoBinned { score += 100 }
+            // Uu tien format 8-bit co Hardware Video HDR va khong gop diem anh (!isVideoBinned) de sac net toi da.
+            if fmt.isVideoHDRSupported { score += 25_000 }
+            if !fmt.isVideoBinned { score += 12_000 }
 
             if score > bestScore {
                 bestScore = score
@@ -665,6 +713,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         let curBrightness = brightness
         let curIr = irLevel
         let curSharpness = sharpness
+        let useHwEv = hardwareExposureBiasActive
         let shouldDrop = paused || (minInterval > 0 && (now - lastFrameSentUptime < minInterval))
         if !shouldDrop {
             lastFrameSentUptime = now
@@ -677,8 +726,9 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         if shouldDrop { return }
 
         let ts = VideoCapturer.createTimeStampNs()
-        if curBrightness == 0 && curIr == 0 && curSharpness == 0 {
-            // Fast path zero-copy: 0% tai CPU/GPU khi mac dinh!
+        let swBrightness = useHwEv ? 0 : curBrightness
+        if swBrightness == 0 && curIr == 0 && curSharpness == 0 {
+            // Fast path zero-copy: 0% tai CPU/GPU khi khong can xu ly phan mem (EV phan cung da chay ngay tren ISP)!
             bufferCapturer.capture(srcBuffer, timeStampNs: ts, rotation: ._0)
         } else if CVPixelBufferIsPlanar(srcBuffer),
                   CVPixelBufferGetPlaneCount(srcBuffer) >= 2,
@@ -708,7 +758,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                             Int32(CVPixelBufferGetBytesPerRowOfPlane(dst, 1)),
                             Int32(w),
                             Int32(h),
-                            Int32(curBrightness),
+                            Int32(swBrightness),
                             Int32(curIr),
                             Int32(curSharpness)
                         )

@@ -235,7 +235,7 @@ struct LvIrWorkspace {
     int cached_sharp;
     int32_t big_lut[511];
     int32_t med_lut[511];
-    uint8_t s_lut[256];
+    int32_t fine_lut[511];
 
     int cached_bright;
     int cached_ir;
@@ -300,33 +300,16 @@ static void lv_ir_ensure_color_lut(LvIrWorkspace *ws, int brightness, int ir_lev
     ws->cached_bright = b;
     ws->cached_ir = ir;
 
-    double c = (ir > 0) ? (0.5 + (double)ir / 50.0) : 1.0;
-    double t = (c > 1.0) ? ((c - 1.0) / 1.5) : 0.0;
-    if (t > 1.0) t = 1.0;
-    double y1 = 0.18 - 0.065 * t;
-    double y2 = 0.50;
-    double y3 = 0.82 + 0.085 * t;
-
+    /* HDR Shadow-Lift khi ir > 0: nang sang ro vung toi xung quanh (15..90) ma KHONG lam chay trang day dia (175..235). */
+    double t = (double)ir / 100.0;
     for (int i = 0; i < 256; ++i) {
         int val;
-        if (c > 1.0) {
+        if (ir > 0) {
             double x = (double)i / 255.0;
-            double curved;
-            if (x <= 0.18) {
-                curved = (x / 0.18) * y1;
-            } else if (x <= 0.50) {
-                double u = (x - 0.18) / 0.32;
-                curved = y1 + (y2 - y1) * u;
-            } else if (x <= 0.82) {
-                double u = (x - 0.50) / 0.32;
-                curved = y2 + (y3 - y2) * u;
-            } else {
-                double u = (x - 0.82) / 0.18;
-                curved = y3 + (1.0 - y3) * u;
-            }
-            val = (int)(curved * 255.0 + (double)b);
+            double lifted = (x <= 0.0) ? 0.0 : ((x >= 1.0) ? 1.0 : (x + 0.55 * t * pow(x, 0.55) * pow(1.0 - x, 2.2)));
+            val = (int)(lifted * 255.0 + (double)b + 0.5);
         } else {
-            val = (int)(((double)i - 128.0) * c + 128.0 + (double)b);
+            val = i + b;
         }
         ws->color_lut[i] = (uint8_t)lv_clamp_i(val, 0, 255);
     }
@@ -337,17 +320,21 @@ static void lv_ir_ensure_clarity_lut(LvIrWorkspace *ws, int sharpness) {
     if (ws->cached_sharp == sh) return;
     ws->cached_sharp = sh;
 
+    /* Natural 3-Scale Crisp Clarity: doi xung diu tay, net sac cac vung duoi dia ma KHONG to den trang gat hay tao halo. */
     double s = (double)sh / 100.0;
-    double dz_big = 1.5, cap_big = 32.0, g_big_dark = 5.2 * s, g_big_light = 4.2 * s;
-    double dz_med = 1.2, cap_med = 20.0, g_med_dark = 4.0 * s, g_med_light = 2.6 * s;
+    double dz_big = 1.5, cap_big = 22.0, g_big = 2.0 * s;
+    double dz_med = 1.0, cap_med = 14.0, g_med = 2.2 * s;
+    double dz_fine = 1.5, cap_fine = 10.0, g_fine = 0.8 * s;
 
     for (int d = -255; d <= 255; ++d) {
         double ad = (d < 0) ? -(double)d : (double)d;
+        double sign = (d < 0) ? -1.0 : 1.0;
+
         int32_t v_big = 0;
         double a_big = ad - dz_big;
         if (a_big > 0.0) {
             double soft = cap_big * tanh(a_big / cap_big);
-            v_big = (d < 0) ? -(int32_t)(soft * g_big_dark) : (int32_t)(soft * g_big_light);
+            v_big = (int32_t)(sign * soft * g_big);
         }
         ws->big_lut[d + 255] = v_big;
 
@@ -355,17 +342,17 @@ static void lv_ir_ensure_clarity_lut(LvIrWorkspace *ws, int sharpness) {
         double a_med = ad - dz_med;
         if (a_med > 0.0) {
             double soft = cap_med * tanh(a_med / cap_med);
-            v_med = (d < 0) ? -(int32_t)(soft * g_med_dark) : (int32_t)(soft * g_med_light);
+            v_med = (int32_t)(sign * soft * g_med);
         }
         ws->med_lut[d + 255] = v_med;
-    }
 
-    double s_blend = 0.45 * s;
-    for (int i = 0; i < 256; ++i) {
-        double x = (double)i / 255.0;
-        double sc = x * x * (3.0 - 2.0 * x);
-        int v = (int)((x + (sc - x) * s_blend) * 255.0 + 0.5);
-        ws->s_lut[i] = (uint8_t)lv_clamp_i(v, 0, 255);
+        int32_t v_fine = 0;
+        double a_fine = ad - dz_fine;
+        if (a_fine > 0.0) {
+            double soft = cap_fine * tanh(a_fine / cap_fine);
+            v_fine = (int32_t)(sign * soft * g_fine);
+        }
+        ws->fine_lut[d + 255] = v_fine;
     }
 }
 
@@ -506,10 +493,10 @@ void lv_ir_process_nv12(
     lv_separable_box_blur(small_buf, big_buf, tmp_buf, dw, dh, r_big);
     lv_separable_box_blur(big_buf, small_buf, tmp_buf, dw, dh, r_big);
 
-    /* 4) Fused 1px denoise + bilinear 2-scale SoftSign clarity + S-curve + color LUT */
-    const int32_t *big_lut = ws->big_lut;
-    const int32_t *med_lut = ws->med_lut;
-    const uint8_t *s_lut   = ws->s_lut;
+    /* 4) Fused HDR Shadow-Lift + Natural 3-Scale Crisp Clarity (khong S-curve gat) */
+    const int32_t *big_lut  = ws->big_lut;
+    const int32_t *med_lut  = ws->med_lut;
+    const int32_t *fine_lut = ws->fine_lut;
     int max_dw = dw - 1;
     int max_dh = dh - 1;
     int last_row = height - 1;
@@ -553,10 +540,11 @@ void lv_ir_process_nv12(
             int b_big = (b_row0[x0] * w00 + b_row0[x1] * w10 + b_row1[x0] * w01 + b_row1[x1] * w11 + interp_half) >> interp_shift;
             int b_med = (m_row0[x0] * w00 + m_row0[x1] * w10 + m_row1[x0] * w01 + m_row1[x1] * w11 + interp_half) >> interp_shift;
 
-            int d_big = lv_clamp_i(y_clean - b_big, -255, 255);
-            int d_med = lv_clamp_i(y_clean - b_med, -255, 255);
-            int boosted = lv_clamp_i(y_clean + big_lut[d_big + 255] + med_lut[d_med + 255], 0, 255);
-            drow[c] = color_lut[s_lut[boosted]];
+            int y_base = color_lut[y_clean];
+            int d_big  = lv_clamp_i(y_clean - b_big, -255, 255);
+            int d_med  = lv_clamp_i(y_clean - b_med, -255, 255);
+            int d_fine = lv_clamp_i(center - y_clean, -255, 255);
+            drow[c] = (uint8_t)lv_clamp_i(y_base + big_lut[d_big + 255] + med_lut[d_med + 255] + fine_lut[d_fine + 255], 0, 255);
         }
     }
 }

@@ -23,8 +23,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.liveview.stream
         PRODUCT_NAME: LiveView
-        MARKETING_VERSION: "2.3.27"
-        CURRENT_PROJECT_VERSION: "36"
+        MARKETING_VERSION: "2.3.28"
+        CURRENT_PROJECT_VERSION: "37"
         SWIFT_VERSION: "5.9"
         SWIFT_STRICT_CONCURRENCY: minimal
         SWIFT_OBJC_BRIDGING_HEADER: Sources/LiveView-Bridging-Header.h
@@ -48,8 +48,8 @@ targets:
         CFBundleDisplayName: LiveView
         CFBundleName: LiveView
         CFBundleIdentifier: com.liveview.stream
-        CFBundleShortVersionString: "2.3.27"
-        CFBundleVersion: "36"
+        CFBundleShortVersionString: "2.3.28"
+        CFBundleVersion: "37"
         UILaunchScreen: {}
         UIUserInterfaceStyle: Dark
         UIRequiresFullScreen: false

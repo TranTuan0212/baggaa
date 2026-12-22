@@ -506,9 +506,9 @@ final class SessionStore: ObservableObject {
 
             let liveRoom = Room(delegate: self)
             room = liveRoom
-            // 1 luong don H.264 @ 30fps (2.4 Mbps) + maintainResolution: giu sac net tuyet doi (khong tu ha do phan giải gay nhoe) ma van mat may.
+            // 1 luong don H.264 @ 30fps (4.5 Mbps) + maintainResolution: giu sac net tuyet doi ca luc dang cu dong ma van mat may.
             let videoPublishOpts = VideoPublishOptions(
-                encoding: VideoEncoding(maxBitrate: 2_400_000, maxFps: 30),
+                encoding: VideoEncoding(maxBitrate: 4_500_000, maxFps: 30),
                 simulcast: false,
                 preferredCodec: .h264,
                 degradationPreference: .maintainResolution
