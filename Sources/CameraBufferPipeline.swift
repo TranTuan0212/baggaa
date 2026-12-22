@@ -455,6 +455,8 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
 
         captureSession.beginConfiguration()
         defer { captureSession.commitConfiguration() }
+        // Tat Wide Color P3 de khop truc tiep .sRGB (giong SloMoLive -> mat may, khong lech mau).
+        captureSession.automaticallyConfiguresCaptureDeviceForWideColor = false
 
         if let existingInput = currentInput {
             captureSession.removeInput(existingInput)
@@ -472,8 +474,9 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         if videoOutput == nil {
             let out = AVCaptureVideoDataOutput()
             out.alwaysDiscardsLateVideoFrames = true
+            // Dung dinh dang goc 420v SDR 8-bit giong SloMoLive -> VideoToolbox HW encode truc tiep khong doi he mau.
             out.videoSettings = [
-                kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+                kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
             ]
             out.setSampleBufferDelegate(self, queue: outputQueue)
             guard captureSession.canAddOutput(out) else { return false }
@@ -486,24 +489,36 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         paramLock.unlock()
         let targetFps = Self.effectiveSensorFps(preferred: prefFps, isCritical: isCritical, isWarmOrHot: isWarmOrHot)
 
-        // Dung .inputPriority + chon dung format NV12 8-bit toi uu cho 30fps HDR / 60fps 4:3 / 120fps chong nhoe cu dong.
+        // Chon dung format goc 8-bit 420v SDR (1280x720 / 1440x1080 / 1920x1080) -> Zero-Copy thang vao VideoToolbox, KHONG downscale CPU.
         if let bestFmt = selectBestFullFovHighFpsFormat(for: device, wantFps: Double(prefFps)) {
             captureSession.sessionPreset = .inputPriority
             do {
                 try device.lockForConfiguration()
                 device.activeFormat = bestFmt
                 device.videoZoomFactor = 1.0
-                if bestFmt.isVideoHDRSupported {
-                    // Bat Apple Hardware Video HDR 8-bit ngay tren ISP: sang ro xung quanh ma KHONG chay trang day dia.
-                    device.automaticallyAdjustsVideoHDREnabled = false
-                    device.isVideoHDREnabled = true
+                if bestFmt.supportedColorSpaces.contains(.sRGB) {
+                    device.activeColorSpace = .sRGB
                 }
+                // Tat Video HDR (giong SloMoLive) de tranh chup ghep da phoi sang gay bong mo kep khi cu dong.
+                if device.automaticallyAdjustsVideoHDREnabled {
+                    device.automaticallyAdjustsVideoHDREnabled = false
+                }
+                if device.isVideoHDREnabled {
+                    device.isVideoHDREnabled = false
+                }
+                // Tat Low Light Boost de iOS khong tu tut FPS hay keo dai man trap trong phong toi.
                 if device.isLowLightBoostSupported {
-                    // Chi bat LowLightBoost o 30fps HDR; tat o 60/120fps de iOS KHONG tu ha FPS trong phong toi.
-                    device.automaticallyEnablesLowLightBoostWhenAvailable = (prefFps <= 35)
+                    device.automaticallyEnablesLowLightBoostWhenAvailable = false
+                }
+                // Tat sua meo hinh hoc de ISP khong warp lai tung frame (giam nhiet + giu do sac net goc).
+                if device.isGeometricDistortionCorrectionSupported {
+                    device.isGeometricDistortionCorrectionEnabled = false
                 }
                 if device.isSmoothAutoFocusSupported {
                     device.isSmoothAutoFocusEnabled = false
+                }
+                if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                    device.whiteBalanceMode = .continuousAutoWhiteBalance
                 }
                 device.isSubjectAreaChangeMonitoringEnabled = true
                 if let (duration, applied) = bestFrameDuration(for: bestFmt, desiredFps: Double(targetFps)) {
@@ -517,6 +532,18 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                 let d = CMVideoFormatDescriptionGetDimensions(bestFmt.formatDescription)
                 activeDimensionsText = "\(d.height)×\(d.width)"
                 device.unlockForConfiguration()
+                // Khoa can bang trang sau 0.8s de ISP khong tinh lai AWB 60-120 lan/giay khi live (giong SloMoLive).
+                sessionQueue.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                    guard let self, let dev = self.currentDevice,
+                          self.isRunning,
+                          dev.isWhiteBalanceModeSupported(.locked),
+                          dev.whiteBalanceMode != .locked else { return }
+                    do {
+                        try dev.lockForConfiguration()
+                        dev.whiteBalanceMode = .locked
+                        dev.unlockForConfiguration()
+                    } catch {}
+                }
             } catch {
                 activeFps = targetFps
                 paramLock.lock()
@@ -594,71 +621,64 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         }
     }
 
-    /// Chon format NV12 8-bit toi uu theo muc tieu 30fps HDR / 60fps 4:3 / 120fps chong nhoe cu dong.
+    /// Chon format NV12 8-bit goc phan cung theo chuan SloMoLive (420v SDR + .sRGB + uu tien Binned mat may & it nhieu).
+    /// - 60fps / 120fps: uu tien dung 1280x720 goc (Zero-Copy, KHONG downscale CPU, lot chuan H.264 Level 4.0 tren Web).
+    /// - 30fps: uu tien 1440x1080 (4:3 goc rong) hoac 1280x720.
     private func selectBestFullFovHighFpsFormat(for device: AVCaptureDevice, wantFps: Double) -> AVCaptureDevice.Format? {
         let candidates: [(AVCaptureDevice.Format, Int, Int, Double, Bool, Bool)] = device.formats.compactMap { fmt in
             let subType = CMFormatDescriptionGetMediaSubType(fmt.formatDescription)
-            let is420f = (subType == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
             let is420v = (subType == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
-            guard is420f || is420v else { return nil }
+            let is420f = (subType == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+            guard is420v || is420f else { return nil }
 
             let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
             let w = Int(dims.width)
             let h = Int(dims.height)
-            guard w >= 640, h >= 480, w <= 2048, h <= 1536 else { return nil }
+            guard w >= 640, h >= 480, w <= 1920, h <= 1440 else { return nil }
 
             let maxRate = fmt.videoSupportedFrameRateRanges.map(\.maxFrameRate).max() ?? 0
             guard maxRate >= 29.5 else { return nil }
 
-            return (fmt, w, h, maxRate, is420f, abs((Double(w) / Double(h)) - (4.0 / 3.0)) < 0.06)
+            return (fmt, w, h, maxRate, is420v, abs((Double(w) / Double(h)) - (4.0 / 3.0)) < 0.06)
         }
         guard !candidates.isEmpty else { return nil }
 
         let want120 = wantFps >= 115.0
         let want60 = wantFps >= 55.0 && !want120
-        let poolForFov: [(AVCaptureDevice.Format, Int, Int, Double, Bool, Bool)] = {
-            if want120 {
-                let p120 = candidates.filter { $0.3 >= 119.0 }
-                if !p120.isEmpty { return p120 }
-                let p60 = candidates.filter { $0.3 >= 59.0 }
-                return p60.isEmpty ? candidates : p60
-            } else if want60 {
-                let p60 = candidates.filter { $0.3 >= 59.0 }
-                return p60.isEmpty ? candidates : p60
-            } else {
-                return candidates
-            }
-        }()
-        let maxFov = poolForFov.map { $0.0.videoFieldOfView }.max() ?? 0
-
-        // 120fps: uu tien 720p (1280x720) sieu mat; 60fps: uu tien 1280x720 / 1108x832 HD lot chuan H.264 Level 4.0;
-        // 30fps: uu tien 4:3 full-FOV 1440x1080 sac net + Hardware Video HDR.
-        let idealArea = want120 ? (1280 * 720) : (want60 ? (1280 * 720) : (1440 * 1080))
         var bestFormat: AVCaptureDevice.Format?
         var bestScore = Int.min
 
-        for (fmt, w, h, maxRate, is420f, isFourThree) in candidates {
+        for (fmt, w, h, maxRate, is420v, isFourThree) in candidates {
+            let maxDim = max(w, h)
+            let minDim = min(w, h)
             var score = 0
+
             if want120 {
-                if maxRate >= 119.0 { score += 450_000 }
-                else if maxRate >= 59.0 { score += 180_000 }
+                if maxRate >= 119.0 { score += 500_000 }
+                else if maxRate >= 59.0 { score += 200_000 }
                 else { score += 10_000 }
+                if maxDim == 1280 && minDim == 720 { score += 120_000 }
+                else if maxDim == 1920 && minDim == 1080 { score += 50_000 }
             } else if want60 {
-                if maxRate >= 59.0 { score += 320_000 }
+                if maxRate >= 59.0 { score += 400_000 }
                 else { score += 10_000 }
+                if maxDim == 1280 && minDim == 720 { score += 120_000 }
+                else if maxDim == 1280 && minDim == 960 { score += 110_000 }
+                else if maxDim == 1440 && minDim == 1080 { score += 80_000 }
+                else if maxDim == 1920 && minDim == 1080 { score += 70_000 }
             } else {
                 score += 200_000
+                if isFourThree { score += 80_000 }
+                if maxDim == 1440 && minDim == 1080 { score += 60_000 }
+                else if maxDim == 1280 && minDim == 720 { score += 50_000 }
+                else if maxDim == 1920 && minDim == 1080 { score += 45_000 }
             }
 
-            if fmt.videoFieldOfView >= maxFov - 1.5 {
-                score += 80_000
-            }
-            score += Int(fmt.videoFieldOfView * 400)
-            if isFourThree { score += want120 ? 15_000 : 60_000 }
-            score -= abs((w * h) - idealArea) / 2000
-            if is420f { score += 500 }
-            if fmt.isVideoHDRSupported { score += want120 ? 15_000 : (want60 ? 25_000 : 40_000) }
-            if !fmt.isVideoBinned { score += want120 ? 5_000 : 12_000 }
+            // Chuan SloMoLive: uu tien Binned (gop 2x2 phan cung tren cam bien -> sang hon, it nhieu, mat may) + 420v + sRGB.
+            if fmt.isVideoBinned { score += 15_000 }
+            if is420v { score += 8_000 }
+            if fmt.supportedColorSpaces.contains(.sRGB) { score += 6_000 }
+            score += Int(fmt.videoFieldOfView * 100)
 
             if score > bestScore {
                 bestScore = score
@@ -772,7 +792,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         }
         var pool: CVPixelBufferPool?
         let pixelAttrs: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
+            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
             kCVPixelBufferWidthKey as String: width,
             kCVPixelBufferHeightKey as String: height,
             kCVPixelBufferIOSurfacePropertiesKey as String: [:]
@@ -799,7 +819,6 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         let curIr = irLevel
         let curSharpness = sharpness
         let useHwEv = hardwareExposureBiasActive
-        let prefFps = preferredFps
         let sensorFps = currentSensorFps
         // O che do 120fps: dung bo dem chan/le (lay 1 bo 1) de ra dung 60.00fps deu nhip (khong judder) ma van giu man trap 1/120s!
         sensorFrameCounter &+= 1
@@ -818,23 +837,11 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         let ts = VideoCapturer.createTimeStampNs()
         let swBrightness = useHwEv ? 0 : curBrightness
 
-        // O 60/120fps: giu tong dien tich <= 1280x720 (921,600 px: 1920x1080 -> 1280x720 HD, 1440x1080 -> 1108x832 HD)
-        // -> sac net chuan HD 720p ma van lot gon H.264 Level 4.0 (<= 216k MB/s, 0 lag tren Web).
-        var outW = w
-        var outH = h
-        if prefFps >= 60 {
-            let maxPixels = 1280.0 * 720.0
-            let curPixels = Double(w * h)
-            if curPixels > maxPixels {
-                let scale = (maxPixels / curPixels).squareRoot()
-                outW = max(320, Int((Double(w) * scale).rounded()) & ~1)
-                outH = max(240, Int((Double(h) * scale).rounded()) & ~1)
-            }
-        }
-        let needScale = (outW != w || outH != h)
-
-        if !needScale && swBrightness == 0 && curIr == 0 && curSharpness == 0 {
-            // Fast path zero-copy: 0% tai CPU/GPU khi khong can scale hay xu ly phan mem!
+        // Zero-Copy goc giong SloMoLive: KHONG downscale bilinear CPU khi o 60/120fps (chi xu ly khi co bo loc/do net).
+        let outW = w
+        let outH = h
+        if swBrightness == 0 && curIr == 0 && curSharpness == 0 {
+            // Fast path zero-copy: day thang NV12 420v tu cam bien vao VideoToolbox HW (0% CPU, sac net 100%!).
             bufferCapturer.capture(srcBuffer, timeStampNs: ts, rotation: ._0)
         } else if CVPixelBufferIsPlanar(srcBuffer),
                   CVPixelBufferGetPlaneCount(srcBuffer) >= 2,
