@@ -90,6 +90,8 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     private var irWorkspace: OpaquePointer? = lv_ir_ws_create()
 
     private var desiredPosition: AVCaptureDevice.Position = .back
+    private var preferredFps: Int = 60    // 30 | 60 | 120 (mac dinh 60fps muot + du goc rong 4:3)
+    private var currentSensorFps: Int = 60
     private var brightness: Int = 0       // -100..+100 (map thang vao EV phan cung cam bien iPhone)
     private var irLevel: Int = 0          // 0..100 (HDR Shadow-Lift + don sac IR)
     private var sharpness: Int = 0        // 0..100 (Natural 3-Scale Crisp Clarity NV12 C core)
@@ -100,6 +102,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     private var lastFrameSentUptime: Double = 0
     private var isStandbyPaused = false
     private var isRunning = false
+    private var isWarmOrHotThermal = false
     private var isCriticalThermal = false
     private var hasCapturedFirstFrame = false
     private var firstFrameContinuation: CheckedContinuation<Void, Never>?
@@ -110,7 +113,8 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     private(set) var activeDimensionsText: String = "4:3"
 
     override init() {
-        let opts = BufferCaptureOptions(dimensions: Dimensions(width: 1080, height: 1440), fps: 30)
+        // Dat tran fps=120 o BufferCaptureOptions de cho phep chuyen nong 30 / 60 / 120 fps ma khong bi cat khung.
+        let opts = BufferCaptureOptions(dimensions: Dimensions(width: 1080, height: 1440), fps: 120)
         let track = LocalVideoTrack.createBufferTrack(name: "live-video", source: .camera, options: opts)
         self.videoTrack = track
         self.bufferCapturer = track.capturer as! BufferCapturer
@@ -136,11 +140,28 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         }
     }
 
-    func start(position: AVCaptureDevice.Position, isCritical: Bool) async -> Bool {
+    private static func normalizeFps(_ fps: Int) -> Int {
+        if fps >= 100 { return 120 }
+        if fps <= 40 { return 30 }
+        return 60
+    }
+
+    private static func effectiveSensorFps(preferred: Int, isCritical: Bool, isWarmOrHot: Bool) -> Int {
+        if isCritical { return 15 }
+        if isWarmOrHot {
+            if preferred >= 120 { return 60 }
+            if preferred >= 60 { return 30 }
+            return 24
+        }
+        return preferred
+    }
+
+    func start(position: AVCaptureDevice.Position, isCritical: Bool, isWarmOrHot: Bool = false) async -> Bool {
         paramLock.lock()
         desiredPosition = position
         isCriticalThermal = isCritical
-        minFrameIntervalSec = isCritical ? (1.0 / 32.0) : 0.0
+        isWarmOrHotThermal = isWarmOrHot
+        minFrameIntervalSec = isCritical ? (1.0 / 16.0) : 0.0
         isStandbyPaused = false
         hasCapturedFirstFrame = false
         paramLock.unlock()
@@ -148,7 +169,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         let configured = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             sessionQueue.async { [weak self] in
                 guard let self else { cont.resume(returning: false); return }
-                let ok = self.configureSessionLocked(position: position, isCritical: isCritical)
+                let ok = self.configureSessionLocked(position: position, isCritical: isCritical, isWarmOrHot: isWarmOrHot)
                 if ok {
                     self.captureSession.startRunning()
                     self.paramLock.lock()
@@ -169,12 +190,36 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         paramLock.lock()
         desiredPosition = position
         let critical = isCriticalThermal
+        let warm = isWarmOrHotThermal
         let standby = isStandbyPaused
         paramLock.unlock()
 
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            _ = self.configureSessionLocked(position: position, isCritical: critical)
+            _ = self.configureSessionLocked(position: position, isCritical: critical, isWarmOrHot: warm)
+            if !standby && !self.captureSession.isRunning {
+                self.captureSession.startRunning()
+            }
+        }
+    }
+
+    /// Chuyen nong 30 / 60 / 120 fps ngay trong luc dang phat (tu chon lai format cam bien tuong ung).
+    func setTargetFps(_ fps: Int) {
+        let normalized = Self.normalizeFps(fps)
+        paramLock.lock()
+        let changed = (preferredFps != normalized)
+        preferredFps = normalized
+        let active = isRunning
+        let pos = desiredPosition
+        let critical = isCriticalThermal
+        let warm = isWarmOrHotThermal
+        let standby = isStandbyPaused
+        paramLock.unlock()
+
+        guard active && changed else { return }
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            _ = self.configureSessionLocked(position: pos, isCritical: critical, isWarmOrHot: warm)
             if !standby && !self.captureSession.isRunning {
                 self.captureSession.startRunning()
             }
@@ -292,17 +337,19 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     }
 
     func applyThermalMode(isCritical: Bool, isWarmOrHot: Bool = false) {
-        let targetFps = isCritical ? 15 : (isWarmOrHot ? 24 : 30)
         paramLock.lock()
         isCriticalThermal = isCritical
-        minFrameIntervalSec = isCritical ? (1.0 / 16.0) : (isWarmOrHot ? (1.0 / 25.0) : 0.0)
+        isWarmOrHotThermal = isWarmOrHot
+        let pref = preferredFps
+        let effFps = Self.effectiveSensorFps(preferred: pref, isCritical: isCritical, isWarmOrHot: isWarmOrHot)
+        minFrameIntervalSec = isCritical ? (1.0 / 16.0) : (isWarmOrHot ? (1.0 / Double(effFps + 2)) : 0.0)
         let active = isRunning
         paramLock.unlock()
 
         guard active else { return }
         sessionQueue.async { [weak self] in
             guard let self, let dev = self.currentDevice else { return }
-            self.applyDeviceFpsLocked(dev, targetFps: targetFps)
+            self.applyDeviceFpsLocked(dev, targetFps: effFps)
         }
     }
 
@@ -398,7 +445,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         return (builtIn, false)
     }
 
-    private func configureSessionLocked(position: AVCaptureDevice.Position, isCritical: Bool) -> Bool {
+    private func configureSessionLocked(position: AVCaptureDevice.Position, isCritical: Bool, isWarmOrHot: Bool = false) -> Bool {
         let (device, isExt) = discoverCamera(position: position)
         guard let device else { return false }
         usingExternalCamera = isExt
@@ -431,9 +478,13 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
             videoOutput = out
         }
 
-        // Dung .inputPriority + chon dung format 4:3 FULL-FOV 100% goc rong nhu cam goc iPhone @ 30fps mat may & muot deu.
-        let targetFps = isCritical ? 15 : 30
-        if let bestFmt = selectBestFullFovHighFpsFormat(for: device, wantFps: 30.0) {
+        paramLock.lock()
+        let prefFps = preferredFps
+        paramLock.unlock()
+        let targetFps = Self.effectiveSensorFps(preferred: prefFps, isCritical: isCritical, isWarmOrHot: isWarmOrHot)
+
+        // Dung .inputPriority + chon dung format NV12 8-bit toi uu cho 30fps HDR / 60fps 4:3 / 120fps chong nhoe cu dong.
+        if let bestFmt = selectBestFullFovHighFpsFormat(for: device, wantFps: Double(prefFps)) {
             captureSession.sessionPreset = .inputPriority
             do {
                 try device.lockForConfiguration()
@@ -455,12 +506,18 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                     device.activeVideoMinFrameDuration = duration
                     device.activeVideoMaxFrameDuration = duration
                     activeFps = applied
+                    paramLock.lock()
+                    currentSensorFps = applied
+                    paramLock.unlock()
                 }
                 let d = CMVideoFormatDescriptionGetDimensions(bestFmt.formatDescription)
                 activeDimensionsText = "\(d.height)×\(d.width)"
                 device.unlockForConfiguration()
             } catch {
-                activeFps = 30
+                activeFps = targetFps
+                paramLock.lock()
+                currentSensorFps = targetFps
+                paramLock.unlock()
             }
         } else {
             if captureSession.canSetSessionPreset(.photo) {
@@ -533,10 +590,9 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         }
     }
 
-    /// Chon format NV12 8-bit @ 60fps co goc nhin (videoFieldOfView) rong nhat & ty le 4:3 full cam bien nhu app Camera goc iPhone.
-    /// Khong gioi han h <= 1080 vi nhieu may iPhone co format 4:3 full-FOV 60fps la 1440x1080 hoac 1920x1440.
+    /// Chon format NV12 8-bit toi uu theo muc tieu 30fps HDR / 60fps 4:3 / 120fps chong nhoe cu dong.
     private func selectBestFullFovHighFpsFormat(for device: AVCaptureDevice, wantFps: Double) -> AVCaptureDevice.Format? {
-        let candidates: [(AVCaptureDevice.Format, Int, Int, Bool, Bool, Bool)] = device.formats.compactMap { fmt in
+        let candidates: [(AVCaptureDevice.Format, Int, Int, Double, Bool, Bool)] = device.formats.compactMap { fmt in
             let subType = CMFormatDescriptionGetMediaSubType(fmt.formatDescription)
             let is420f = (subType == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
             let is420v = (subType == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
@@ -548,37 +604,57 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
             guard w >= 640, h >= 480, w <= 2048, h <= 1536 else { return nil }
 
             let maxRate = fmt.videoSupportedFrameRateRanges.map(\.maxFrameRate).max() ?? 0
-            let has60 = maxRate >= (wantFps - 0.5)
-            let has30 = maxRate >= 29.5
-            guard has60 || has30 else { return nil }
+            guard maxRate >= 29.5 else { return nil }
 
-            return (fmt, w, h, has60, is420f, abs((Double(w) / Double(h)) - (4.0 / 3.0)) < 0.06)
+            return (fmt, w, h, maxRate, is420f, abs((Double(w) / Double(h)) - (4.0 / 3.0)) < 0.06)
         }
         guard !candidates.isEmpty else { return nil }
 
-        let poolForFov = candidates.filter { $0.3 }
-        let maxFov = (poolForFov.isEmpty ? candidates : poolForFov)
-            .map { $0.0.videoFieldOfView }
-            .max() ?? 0
+        let want120 = wantFps >= 115.0
+        let want60 = wantFps >= 55.0 && !want120
+        let poolForFov: [(AVCaptureDevice.Format, Int, Int, Double, Bool, Bool)] = {
+            if want120 {
+                let p120 = candidates.filter { $0.3 >= 119.0 }
+                if !p120.isEmpty { return p120 }
+                let p60 = candidates.filter { $0.3 >= 59.0 }
+                return p60.isEmpty ? candidates : p60
+            } else if want60 {
+                let p60 = candidates.filter { $0.3 >= 59.0 }
+                return p60.isEmpty ? candidates : p60
+            } else {
+                return candidates
+            }
+        }()
+        let maxFov = poolForFov.map { $0.0.videoFieldOfView }.max() ?? 0
 
-        let idealArea = 1440 * 1080
+        // 120fps: uu tien 720p (1280x720) sieu mat & du bit/pixel (neu cam truoc chi co 1080p@120 se tu lay 1080p@120).
+        // 30fps / 60fps: uu tien 4:3 full-FOV 1440x1080 sac net + Hardware Video HDR.
+        let idealArea = want120 ? (1280 * 720) : (1440 * 1080)
         var bestFormat: AVCaptureDevice.Format?
         var bestScore = Int.min
 
-        for (fmt, w, h, has60, is420f, isFourThree) in candidates {
+        for (fmt, w, h, maxRate, is420f, isFourThree) in candidates {
             var score = 0
-            if has60 { score += 200_000 } else { score += 10_000 }
-            // Giu nguyen cong thuc chon format full-FOV 4:3 nhu ban truoc khi them ma hoa (v2.3.15).
+            if want120 {
+                if maxRate >= 119.0 { score += 450_000 }
+                else if maxRate >= 59.0 { score += 180_000 }
+                else { score += 10_000 }
+            } else if want60 {
+                if maxRate >= 59.0 { score += 320_000 }
+                else { score += 10_000 }
+            } else {
+                score += 200_000
+            }
+
             if fmt.videoFieldOfView >= maxFov - 1.5 {
                 score += 80_000
             }
             score += Int(fmt.videoFieldOfView * 400)
-            if isFourThree { score += 45_000 }
+            if isFourThree { score += want120 ? 15_000 : 60_000 }
             score -= abs((w * h) - idealArea) / 2000
             if is420f { score += 500 }
-            // Uu tien format 8-bit co Hardware Video HDR va khong gop diem anh (!isVideoBinned) de sac net toi da.
-            if fmt.isVideoHDRSupported { score += 25_000 }
-            if !fmt.isVideoBinned { score += 12_000 }
+            if fmt.isVideoHDRSupported { score += want120 ? 15_000 : (want60 ? 25_000 : 40_000) }
+            if !fmt.isVideoBinned { score += want120 ? 5_000 : 12_000 }
 
             if score > bestScore {
                 bestScore = score
@@ -621,7 +697,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
 
     private func applyDeviceFpsLocked(_ device: AVCaptureDevice?, targetFps: Int) {
         guard let device,
-              let (duration, applied) = bestFrameDuration(for: device.activeFormat, desiredFps: Double(max(15, min(60, targetFps)))) else {
+              let (duration, applied) = bestFrameDuration(for: device.activeFormat, desiredFps: Double(max(15, min(120, targetFps)))) else {
             return
         }
         do {
@@ -630,6 +706,9 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
             device.activeVideoMaxFrameDuration = duration
             device.unlockForConfiguration()
             activeFps = applied
+            paramLock.lock()
+            currentSensorFps = applied
+            paramLock.unlock()
         } catch {}
     }
 
@@ -707,6 +786,8 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         guard let srcBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
         let now = ProcessInfo.processInfo.systemUptime
+        let w = CVPixelBufferGetWidth(srcBuffer)
+        let h = CVPixelBufferGetHeight(srcBuffer)
         paramLock.lock()
         let paused = isStandbyPaused || !isRunning
         let minInterval = minFrameIntervalSec
@@ -714,7 +795,11 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         let curIr = irLevel
         let curSharpness = sharpness
         let useHwEv = hardwareExposureBiasActive
-        let shouldDrop = paused || (minInterval > 0 && (now - lastFrameSentUptime < minInterval))
+        let sensorFps = currentSensorFps
+        // Khi cam bien chay 1080p@120fps ma keo Do net > 0%: giu nguyen man trap 1/120s chong nhoe, nhung loc CPU o 60fps de sieu mat may.
+        let cpuCoolInterval: Double = (curSharpness > 0 && w * h > 1_000_000 && sensorFps > 65) ? (1.0 / 62.0) : 0.0
+        let effInterval = max(minInterval, cpuCoolInterval)
+        let shouldDrop = paused || (effInterval > 0 && (now - lastFrameSentUptime < effInterval))
         if !shouldDrop {
             lastFrameSentUptime = now
             hasCapturedFirstFrame = true
@@ -733,8 +818,6 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         } else if CVPixelBufferIsPlanar(srcBuffer),
                   CVPixelBufferGetPlaneCount(srcBuffer) >= 2,
                   let ws = irWorkspace {
-            let w = CVPixelBufferGetWidth(srcBuffer)
-            let h = CVPixelBufferGetHeight(srcBuffer)
             if let pool = ensureNv12Pool(width: w, height: h) {
                 var outPb: CVPixelBuffer?
                 if CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &outPb) == kCVReturnSuccess,

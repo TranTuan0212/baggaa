@@ -334,6 +334,25 @@ struct ViewerView: View {
             }
         }
 
+        // Toc do khung hinh: 30fps HDR / 60fps Muot / 120fps Net cu dong
+        HStack(spacing: 5) {
+            ForEach([30, 60, 120], id: \.self) { fps in
+                Button("\(fps)fps") {
+                    store.selectViewerFps(fps)
+                }
+                .font(.system(size: 12, weight: .bold))
+                .frame(maxWidth: .infinity, minHeight: 32)
+                .background(
+                    Group {
+                        if store.targetFps == fps { LVTheme.primaryGradient }
+                        else { Color(hex: 0x162940) }
+                    }
+                )
+                .foregroundColor(.white)
+                .cornerRadius(9)
+            }
+        }
+
         if store.focusMode == "manual" {
             HStack(spacing: 8) {
                 Text("◎").font(.system(size: 13)).foregroundColor(Color(hex: 0x8CD2FF)).frame(width: 20)

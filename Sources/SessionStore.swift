@@ -43,6 +43,7 @@ final class SessionStore: ObservableObject {
     @Published var sharpnessLevel: Double = 0
     @Published var focusMode: String = "auto"
     @Published var focusPosition: Double = 50
+    @Published var targetFps: Int = 60
 
     private var token = ""
     private var publisherSessionId = ""
@@ -506,9 +507,9 @@ final class SessionStore: ObservableObject {
 
             let liveRoom = Room(delegate: self)
             room = liveRoom
-            // 1 luong don H.264 @ 30fps (4.5 Mbps) + maintainResolution: giu sac net tuyet doi ca luc dang cu dong ma van mat may.
+            // 1 luong don H.264 @ 30/60/120fps (5.5 Mbps) + maintainResolution: muot, du bit ca luc cu dong & mat may (zero-copy NV12).
             let videoPublishOpts = VideoPublishOptions(
-                encoding: VideoEncoding(maxBitrate: 4_500_000, maxFps: 30),
+                encoding: VideoEncoding(maxBitrate: 5_500_000, maxFps: 120),
                 simulcast: false,
                 preferredCodec: .h264,
                 degradationPreference: .maintainResolution
@@ -531,10 +532,11 @@ final class SessionStore: ObservableObject {
             _ = try await liveRoom.localParticipant.setMicrophone(enabled: true)
 
             let pipeline = CameraBufferPipeline()
+            pipeline.setTargetFps(targetFps)
             pipeline.setSharpness(Int(sharpnessLevel))
             pipeline.setFocus(mode: focusMode, positionPercent: Int(focusPosition))
             cameraPipeline = pipeline
-            let camStarted = await pipeline.start(position: cameraPosition, isCritical: thermalIsCritical)
+            let camStarted = await pipeline.start(position: cameraPosition, isCritical: thermalIsCritical, isWarmOrHot: thermalIsWarn)
             guard camStarted else {
                 throw NSError(domain: "LiveView", code: -1, userInfo: [NSLocalizedDescriptionKey: "Không khởi động được camera thiết bị"])
             }
@@ -593,6 +595,13 @@ final class SessionStore: ObservableObject {
         let clamped = max(0, min(100, level))
         sharpnessLevel = Double(clamped)
         cameraPipeline?.setSharpness(clamped)
+    }
+
+    func applyLocalPublisherFps(_ fps: Int) {
+        let normalized = (fps >= 100) ? 120 : ((fps <= 40) ? 30 : 60)
+        targetFps = normalized
+        cameraPipeline?.setTargetFps(normalized)
+        statusText = "Tốc độ khung hình: \(normalized) fps"
     }
 
     private func evaluatePublisherStandby() {
@@ -818,6 +827,12 @@ final class SessionStore: ObservableObject {
         }
     }
 
+    func selectViewerFps(_ fps: Int) {
+        let normalized = (fps >= 100) ? 120 : ((fps <= 40) ? 30 : 60)
+        targetFps = normalized
+        sendCommand("SET_FPS", details: ["fps": normalized])
+    }
+
     func queueViewerFocusPosition(_ pos: Int) {
         focusMode = "manual"
         let clamped = max(0, min(100, pos))
@@ -1010,6 +1025,12 @@ final class SessionStore: ObservableObject {
             sharpnessLevel = Double(level)
             cameraPipeline?.setSharpness(level)
             statusText = "Độ nét hình ảnh: \(level)%"
+        case "SET_FPS":
+            let raw = (obj["fps"] as? NSNumber)?.intValue ?? 60
+            let fps = (raw >= 100) ? 120 : ((raw <= 40) ? 30 : 60)
+            targetFps = fps
+            cameraPipeline?.setTargetFps(fps)
+            statusText = "Tốc độ khung hình: \(fps) fps"
         case "SET_FOCUS":
             let mode = (obj["mode"] as? String) ?? "auto"
             let pos = (obj["position"] as? NSNumber)?.intValue
