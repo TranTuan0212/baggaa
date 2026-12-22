@@ -631,17 +631,18 @@ final class SessionStore: ObservableObject {
             return
         }
 
-        // Chuyen giua 30 <-> 60/120: republish rieng track video (~0.3s, khong ngat mic) de VideoToolbox khoi tao dung maxFps 30 hoac 60.
+        // Chuyen giua 30 <-> 60/120: dung han camera cu -> unpublish track cu -> tao pipeline & publish moi (khong ngat mic).
         fpsSwitchTask?.cancel()
         fpsSwitchTask = Task { [weak self] in
             guard let self else { return }
+            if let oldPipeline = self.cameraPipeline {
+                self.cameraPipeline = nil
+                await oldPipeline.stopAndWait()
+            }
             if let oldPub = self.publishedVideoTrack {
                 self.publishedVideoTrack = nil
                 try? await liveRoom.localParticipant.unpublish(publication: oldPub)
             }
-            self.cameraPipeline?.stop()
-            self.cameraPipeline = nil
-            try? await Task.sleep(nanoseconds: 150_000_000)
             guard !Task.isCancelled, self.running, self.role == "publisher", self.room === liveRoom else { return }
 
             let newPipeline = CameraBufferPipeline(initialFps: normalized)

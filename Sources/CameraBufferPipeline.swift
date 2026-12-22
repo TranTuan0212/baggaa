@@ -135,7 +135,16 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         if let obs = interruptionObserver {
             NotificationCenter.default.removeObserver(obs)
         }
-        stop()
+        if motionManager.isAccelerometerActive {
+            motionManager.stopAccelerometerUpdates()
+        }
+        // Tuyet doi KHONG goi stop() hay tao [weak self] trong deinit (gay crash EXC_BREAKPOINT tren Swift runtime).
+        let session = captureSession
+        sessionQueue.async {
+            if session.isRunning {
+                session.stopRunning()
+            }
+        }
     }
 
     private static func normalizeFps(_ fps: Int) -> Int {
@@ -419,24 +428,51 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
 
         let session = captureSession
         sessionQueue.async { [weak self] in
-            if session.isRunning {
-                session.stopRunning()
-            }
-            session.beginConfiguration()
-            for inp in session.inputs {
-                session.removeInput(inp)
-            }
-            for out in session.outputs {
-                if let vOut = out as? AVCaptureVideoDataOutput {
-                    vOut.setSampleBufferDelegate(nil, queue: nil)
-                }
-                session.removeOutput(out)
-            }
-            session.commitConfiguration()
+            Self.tearDownCaptureSession(session)
             self?.currentInput = nil
             self?.videoOutput = nil
             self?.currentDevice = nil
         }
+    }
+
+    /// Dung han AVCaptureSession va cho giai phong phan cung xong 100% truoc khi unpublish / tao pipeline moi.
+    func stopAndWait() async {
+        paramLock.lock()
+        isRunning = false
+        isStandbyPaused = false
+        let cont = firstFrameContinuation
+        firstFrameContinuation = nil
+        paramLock.unlock()
+        cont?.resume()
+        stopMotionOrientationTracking()
+
+        let session = captureSession
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            sessionQueue.async { [weak self] in
+                Self.tearDownCaptureSession(session)
+                self?.currentInput = nil
+                self?.videoOutput = nil
+                self?.currentDevice = nil
+                done.resume()
+            }
+        }
+    }
+
+    private static func tearDownCaptureSession(_ session: AVCaptureSession) {
+        if session.isRunning {
+            session.stopRunning()
+        }
+        session.beginConfiguration()
+        for inp in session.inputs {
+            session.removeInput(inp)
+        }
+        for out in session.outputs {
+            if let vOut = out as? AVCaptureVideoDataOutput {
+                vOut.setSampleBufferDelegate(nil, queue: nil)
+            }
+            session.removeOutput(out)
+        }
+        session.commitConfiguration()
     }
 
     // MARK: - Session Setup (sessionQueue)
