@@ -259,7 +259,9 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         do {
             try device.lockForConfiguration()
             defer { device.unlockForConfiguration() }
-            device.exposureMode = .continuousAutoExposure
+            if device.exposureMode != .continuousAutoExposure {
+                device.exposureMode = .continuousAutoExposure
+            }
             device.setExposureTargetBias(clampedEv, completionHandler: nil)
             return true
         } catch {
@@ -524,8 +526,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                 }
                 device.isSubjectAreaChangeMonitoringEnabled = true
                 if let (duration, applied) = bestFrameDuration(for: bestFmt, desiredFps: Double(targetFps)) {
-                    device.activeVideoMinFrameDuration = duration
-                    device.activeVideoMaxFrameDuration = duration
+                    setDeviceFrameDurationLocked(device, duration: duration)
                     activeFps = applied
                     paramLock.lock()
                     currentSensorFps = applied
@@ -740,6 +741,18 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         return (clampedDur, max(15, Int(round(bestClamped))))
     }
 
+    /// Gan activeVideoMin/MaxFrameDuration dung thu tu (tranh loi min > max khi giam 60 -> 30fps khien iOS mo khoa phoi sang tut con 3-7fps).
+    private func setDeviceFrameDurationLocked(_ device: AVCaptureDevice, duration: CMTime) {
+        let curMax = device.activeVideoMaxFrameDuration
+        if curMax.isValid && CMTimeCompare(duration, curMax) > 0 {
+            device.activeVideoMaxFrameDuration = duration
+            device.activeVideoMinFrameDuration = duration
+        } else {
+            device.activeVideoMinFrameDuration = duration
+            device.activeVideoMaxFrameDuration = duration
+        }
+    }
+
     private func applyDeviceFpsLocked(_ device: AVCaptureDevice?, targetFps: Int) {
         guard let device,
               let (duration, applied) = bestFrameDuration(for: device.activeFormat, desiredFps: Double(max(15, min(120, targetFps)))) else {
@@ -747,8 +760,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         }
         do {
             try device.lockForConfiguration()
-            device.activeVideoMinFrameDuration = duration
-            device.activeVideoMaxFrameDuration = duration
+            setDeviceFrameDurationLocked(device, duration: duration)
             device.unlockForConfiguration()
             activeFps = applied
             paramLock.lock()
