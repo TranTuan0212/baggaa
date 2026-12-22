@@ -92,6 +92,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     private var desiredPosition: AVCaptureDevice.Position = .back
     private var preferredFps: Int = 60    // 30 | 60 | 120 (mac dinh 60fps muot + du goc rong 4:3)
     private var currentSensorFps: Int = 60
+    private var sensorFrameCounter: UInt64 = 0
     private var brightness: Int = 0       // -100..+100 (map thang vao EV phan cung cam bien iPhone)
     private var irLevel: Int = 0          // 0..100 (HDR Shadow-Lift + don sac IR)
     private var sharpness: Int = 0        // 0..100 (Natural 3-Scale Crisp Clarity NV12 C core)
@@ -498,7 +499,8 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                     device.isVideoHDREnabled = true
                 }
                 if device.isLowLightBoostSupported {
-                    device.automaticallyEnablesLowLightBoostWhenAvailable = true
+                    // Chi bat LowLightBoost o 30fps HDR; tat o 60/120fps de iOS KHONG tu ha FPS trong phong toi.
+                    device.automaticallyEnablesLowLightBoostWhenAvailable = (prefFps <= 35)
                 }
                 if device.isSmoothAutoFocusSupported {
                     device.isSmoothAutoFocusEnabled = false
@@ -629,9 +631,9 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         }()
         let maxFov = poolForFov.map { $0.0.videoFieldOfView }.max() ?? 0
 
-        // 120fps: uu tien 720p (1280x720) sieu mat; 60fps: uu tien 960x720 / 1280x960 lot chuan H.264 Level 4.0;
+        // 120fps: uu tien 720p (1280x720) sieu mat; 60fps: uu tien 1280x720 / 1108x832 HD lot chuan H.264 Level 4.0;
         // 30fps: uu tien 4:3 full-FOV 1440x1080 sac net + Hardware Video HDR.
-        let idealArea = want120 ? (1280 * 720) : (want60 ? (960 * 720) : (1440 * 1080))
+        let idealArea = want120 ? (1280 * 720) : (want60 ? (1280 * 720) : (1440 * 1080))
         var bestFormat: AVCaptureDevice.Format?
         var bestScore = Int.min
 
@@ -799,11 +801,10 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         let useHwEv = hardwareExposureBiasActive
         let prefFps = preferredFps
         let sensorFps = currentSensorFps
-        // O che do 120fps: giu cam bien quay 120fps (man trap cung 1/120s chong nhoe cu dong) nhung day len WebRTC dung 60fps
-        // de lot gon chuan H.264 Level 4.0 tren moi trinh duyet Web (khong lag/khong nghen tieng).
-        let webSmoothInterval: Double = (sensorFps > 65) ? (1.0 / 61.0) : 0.0
-        let effInterval = max(minInterval, webSmoothInterval)
-        let shouldDrop = paused || (effInterval > 0 && (now - lastFrameSentUptime < effInterval))
+        // O che do 120fps: dung bo dem chan/le (lay 1 bo 1) de ra dung 60.00fps deu nhip (khong judder) ma van giu man trap 1/120s!
+        sensorFrameCounter &+= 1
+        let dropFor120To60 = (sensorFps > 65) && ((sensorFrameCounter & 1) == 1)
+        let shouldDrop = paused || dropFor120To60 || (minInterval > 0 && (now - lastFrameSentUptime < minInterval))
         if !shouldDrop {
             lastFrameSentUptime = now
             hasCapturedFirstFrame = true
@@ -817,13 +818,15 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         let ts = VideoCapturer.createTimeStampNs()
         let swBrightness = useHwEv ? 0 : curBrightness
 
-        // O 60/120fps: giu canh dai <= 960 (VD 1080x1440 -> 720x960, 1920x1080 -> 960x540) de <= 162k MB/s (chuan H.264 Level 4.0, 0 lag tren Web).
+        // O 60/120fps: giu tong dien tich <= 1280x720 (921,600 px: 1920x1080 -> 1280x720 HD, 1440x1080 -> 1108x832 HD)
+        // -> sac net chuan HD 720p ma van lot gon H.264 Level 4.0 (<= 216k MB/s, 0 lag tren Web).
         var outW = w
         var outH = h
         if prefFps >= 60 {
-            let maxSide = max(w, h)
-            if maxSide > 960 {
-                let scale = 960.0 / Double(maxSide)
+            let maxPixels = 1280.0 * 720.0
+            let curPixels = Double(w * h)
+            if curPixels > maxPixels {
+                let scale = (maxPixels / curPixels).squareRoot()
                 outW = max(320, Int((Double(w) * scale).rounded()) & ~1)
                 outH = max(240, Int((Double(h) * scale).rounded()) & ~1)
             }
