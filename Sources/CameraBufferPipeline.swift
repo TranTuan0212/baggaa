@@ -619,9 +619,9 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         }
     }
 
-    /// Chon format NV12 8-bit goc phan cung theo chuan SloMoLive (420v SDR + .sRGB + uu tien Binned mat may & it nhieu).
-    /// - 60fps / 120fps: uu tien dung 1280x720 goc (Zero-Copy, KHONG downscale CPU, lot chuan H.264 Level 4.0 tren Web).
-    /// - 30fps: uu tien 1440x1080 (4:3 goc rong) hoac 1280x720.
+    /// Chon format NV12 8-bit goc phan cung FULL-FOV (goc rong 100% nhu camera goc iPhone, KHONG bi crop/thu gan):
+    /// - Luon uu tien videoFieldOfView rong nhat (maxFov) + ty le 4:3 day khung o 30fps & 60fps (1280x960 / 1440x1080).
+    /// - Giu nguyen 420v SDR + .sRGB + Binned (Zero-Copy 0% CPU, mat may & it nhieu).
     private func selectBestFullFovHighFpsFormat(for device: AVCaptureDevice, wantFps: Double) -> AVCaptureDevice.Format? {
         let candidates: [(AVCaptureDevice.Format, Int, Int, Double, Bool, Bool)] = device.formats.compactMap { fmt in
             let subType = CMFormatDescriptionGetMediaSubType(fmt.formatDescription)
@@ -632,7 +632,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
             let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
             let w = Int(dims.width)
             let h = Int(dims.height)
-            guard w >= 640, h >= 480, w <= 1920, h <= 1440 else { return nil }
+            guard w >= 640, h >= 480, w <= 2048, h <= 1536 else { return nil }
 
             let maxRate = fmt.videoSupportedFrameRateRanges.map(\.maxFrameRate).max() ?? 0
             guard maxRate >= 29.5 else { return nil }
@@ -643,6 +643,22 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
 
         let want120 = wantFps >= 115.0
         let want60 = wantFps >= 55.0 && !want120
+        let poolForFov: [(AVCaptureDevice.Format, Int, Int, Double, Bool, Bool)] = {
+            if want120 {
+                let p120 = candidates.filter { $0.3 >= 119.0 }
+                if !p120.isEmpty { return p120 }
+                let p60 = candidates.filter { $0.3 >= 59.0 }
+                return p60.isEmpty ? candidates : p60
+            } else if want60 {
+                let p60 = candidates.filter { $0.3 >= 59.0 }
+                return p60.isEmpty ? candidates : p60
+            } else {
+                return candidates
+            }
+        }()
+        let maxFov = poolForFov.map { $0.0.videoFieldOfView }.max() ?? 0
+        let idealArea = want120 ? (1280 * 720) : (1440 * 1080)
+
         var bestFormat: AVCaptureDevice.Format?
         var bestScore = Int.min
 
@@ -655,28 +671,28 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                 if maxRate >= 119.0 { score += 500_000 }
                 else if maxRate >= 59.0 { score += 200_000 }
                 else { score += 10_000 }
-                if maxDim == 1280 && minDim == 720 { score += 120_000 }
-                else if maxDim == 1920 && minDim == 1080 { score += 50_000 }
+                if maxDim == 1280 && minDim == 720 { score += 40_000 }
+                else if maxDim == 1920 && minDim == 1080 { score += 20_000 }
             } else if want60 {
                 if maxRate >= 59.0 { score += 400_000 }
                 else { score += 10_000 }
-                if maxDim == 1280 && minDim == 720 { score += 120_000 }
-                else if maxDim == 1280 && minDim == 960 { score += 110_000 }
-                else if maxDim == 1440 && minDim == 1080 { score += 80_000 }
-                else if maxDim == 1920 && minDim == 1080 { score += 70_000 }
+                if isFourThree { score += 90_000 }
             } else {
                 score += 200_000
-                if isFourThree { score += 80_000 }
-                if maxDim == 1440 && minDim == 1080 { score += 60_000 }
-                else if maxDim == 1280 && minDim == 720 { score += 50_000 }
-                else if maxDim == 1920 && minDim == 1080 { score += 45_000 }
+                if isFourThree { score += 90_000 }
             }
 
-            // Chuan SloMoLive: uu tien Binned (gop 2x2 phan cung tren cam bien -> sang hon, it nhieu, mat may) + 420v + sRGB.
+            // Uu tien tuyet doi goc nhin rong nhat (full-FOV nhu cam goc, chong crop/thu gan o 60fps).
+            if fmt.videoFieldOfView >= maxFov - 1.5 {
+                score += 160_000
+            }
+            score += Int(fmt.videoFieldOfView * 500)
+            score -= abs((w * h) - idealArea) / 2500
+
+            // Giu tie-breaker chuan SloMoLive: Binned (gop 2x2 phan cung sang/mat) + 420v + sRGB.
             if fmt.isVideoBinned { score += 15_000 }
             if is420v { score += 8_000 }
             if fmt.supportedColorSpaces.contains(.sRGB) { score += 6_000 }
-            score += Int(fmt.videoFieldOfView * 100)
 
             if score > bestScore {
                 bestScore = score
