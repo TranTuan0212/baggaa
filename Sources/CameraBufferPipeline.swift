@@ -84,25 +84,19 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     private var videoOutput: AVCaptureVideoDataOutput?
     private let motionManager = CMMotionManager()
     private var currentVideoOrientation: AVCaptureVideoOrientation = .portrait
-    private var nv12Pool: CVPixelBufferPool?
-    private var poolWidth = 0
-    private var poolHeight = 0
-    private var irWorkspace: OpaquePointer? = lv_ir_ws_create()
 
     private var desiredPosition: AVCaptureDevice.Position = .back
-    private var preferredFps: Int = 60    // 30 | 60 | 120 (mac dinh 60fps muot + du goc rong 4:3)
+    private var preferredFps: Int = 60    // 30 | 60 | 120 (mac dinh 60fps Zero-Copy mat may)
     private var currentSensorFps: Int = 60
     private var sensorFrameCounter: UInt64 = 0
-    private var brightness: Int = 0       // -100..+100 (map thang vao EV phan cung cam bien iPhone)
-    private var irLevel: Int = 0          // 0..100 (HDR Shadow-Lift + don sac IR)
-    private var sharpness: Int = 0        // 0..100 (Natural 3-Scale Crisp Clarity NV12 C core)
-    private var hardwareExposureBiasActive = false
+    private var brightness: Int = 0       // -100..+100 (map thang vao EV phan cung cam bien iPhone, 0% CPU)
     private var focusModeSetting: String = "auto" // auto | near | far | manual
     private var manualLensPosition: Float = 0.5   // 0.0 (gan nhat) .. 1.0 (xa nhat)
     private var minFrameIntervalSec: Double = 0.0
     private var lastFrameSentUptime: Double = 0
     private var isStandbyPaused = false
     private var isRunning = false
+    private var isFairThermal = false
     private var isWarmOrHotThermal = false
     private var isCriticalThermal = false
     private var hasCapturedFirstFrame = false
@@ -137,10 +131,6 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
             NotificationCenter.default.removeObserver(obs)
         }
         stop()
-        if let ws = irWorkspace {
-            lv_ir_ws_destroy(ws)
-            irWorkspace = nil
-        }
     }
 
     private static func normalizeFps(_ fps: Int) -> Int {
@@ -149,21 +139,24 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         return 60
     }
 
-    private static func effectiveSensorFps(preferred: Int, isCritical: Bool, isWarmOrHot: Bool) -> Int {
+    private static func effectiveSensorFps(preferred: Int, isCritical: Bool, isWarmOrHot: Bool, isFair: Bool = false) -> Int {
         if isCritical { return 15 }
-        if isWarmOrHot {
+        if isWarmOrHot { return 24 }
+        // Ha nhiet som ngay khi may chom am (.fair): 120 -> 60, 60 -> 30 de than may khong bao gio nong rat.
+        if isFair {
             if preferred >= 120 { return 60 }
             if preferred >= 60 { return 30 }
-            return 24
+            return 30
         }
         return preferred
     }
 
-    func start(position: AVCaptureDevice.Position, isCritical: Bool, isWarmOrHot: Bool = false) async -> Bool {
+    func start(position: AVCaptureDevice.Position, isCritical: Bool, isWarmOrHot: Bool = false, isFair: Bool = false) async -> Bool {
         paramLock.lock()
         desiredPosition = position
         isCriticalThermal = isCritical
         isWarmOrHotThermal = isWarmOrHot
+        isFairThermal = isFair
         minFrameIntervalSec = isCritical ? (1.0 / 16.0) : 0.0
         isStandbyPaused = false
         hasCapturedFirstFrame = false
@@ -172,7 +165,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         let configured = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             sessionQueue.async { [weak self] in
                 guard let self else { cont.resume(returning: false); return }
-                let ok = self.configureSessionLocked(position: position, isCritical: isCritical, isWarmOrHot: isWarmOrHot)
+                let ok = self.configureSessionLocked(position: position, isCritical: isCritical, isWarmOrHot: isWarmOrHot, isFair: isFair)
                 if ok {
                     self.captureSession.startRunning()
                     self.paramLock.lock()
@@ -194,12 +187,13 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         desiredPosition = position
         let critical = isCriticalThermal
         let warm = isWarmOrHotThermal
+        let fair = isFairThermal
         let standby = isStandbyPaused
         paramLock.unlock()
 
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            _ = self.configureSessionLocked(position: position, isCritical: critical, isWarmOrHot: warm)
+            _ = self.configureSessionLocked(position: position, isCritical: critical, isWarmOrHot: warm, isFair: fair)
             if !standby && !self.captureSession.isRunning {
                 self.captureSession.startRunning()
             }
@@ -216,13 +210,14 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         let pos = desiredPosition
         let critical = isCriticalThermal
         let warm = isWarmOrHotThermal
+        let fair = isFairThermal
         let standby = isStandbyPaused
         paramLock.unlock()
 
         guard active && changed else { return }
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            _ = self.configureSessionLocked(position: pos, isCritical: critical, isWarmOrHot: warm)
+            _ = self.configureSessionLocked(position: pos, isCritical: critical, isWarmOrHot: warm, isFair: fair)
             if !standby && !self.captureSession.isRunning {
                 self.captureSession.startRunning()
             }
@@ -237,10 +232,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
 
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            let appliedHw = self.applyExposureBiasLocked(self.currentDevice, brightnessLevel: clamped)
-            self.paramLock.lock()
-            self.hardwareExposureBiasActive = appliedHw
-            self.paramLock.unlock()
+            _ = self.applyExposureBiasLocked(self.currentDevice, brightnessLevel: clamped)
         }
     }
 
@@ -265,15 +257,13 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     }
 
     func setIrLevel(_ level: Int) {
-        paramLock.lock()
-        irLevel = max(0, min(100, level))
-        paramLock.unlock()
+        // Bo loc Khu suong / Tuong phan da chuyen sang GPU tren trinh duyet Web de iPhone chay 100% Zero-Copy sieu mat.
+        _ = level
     }
 
     func setSharpness(_ level: Int) {
-        paramLock.lock()
-        sharpness = max(0, min(100, level))
-        paramLock.unlock()
+        // Bo loc Lam net Unsharp Mask da chuyen sang GPU tren trinh duyet Web de iPhone chay 100% Zero-Copy (0% CPU).
+        _ = level
     }
 
     func setFocus(mode: String, positionPercent: Int? = nil) {
@@ -339,13 +329,14 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         }
     }
 
-    func applyThermalMode(isCritical: Bool, isWarmOrHot: Bool = false) {
+    func applyThermalMode(isCritical: Bool, isWarmOrHot: Bool = false, isFair: Bool = false) {
         paramLock.lock()
         isCriticalThermal = isCritical
         isWarmOrHotThermal = isWarmOrHot
+        isFairThermal = isFair
         let pref = preferredFps
-        let effFps = Self.effectiveSensorFps(preferred: pref, isCritical: isCritical, isWarmOrHot: isWarmOrHot)
-        minFrameIntervalSec = isCritical ? (1.0 / 16.0) : (isWarmOrHot ? (1.0 / Double(effFps + 2)) : 0.0)
+        let effFps = Self.effectiveSensorFps(preferred: pref, isCritical: isCritical, isWarmOrHot: isWarmOrHot, isFair: isFair)
+        minFrameIntervalSec = isCritical ? (1.0 / 16.0) : (isWarmOrHot ? (1.0 / 25.0) : 0.0)
         let active = isRunning
         paramLock.unlock()
 
@@ -448,7 +439,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         return (builtIn, false)
     }
 
-    private func configureSessionLocked(position: AVCaptureDevice.Position, isCritical: Bool, isWarmOrHot: Bool = false) -> Bool {
+    private func configureSessionLocked(position: AVCaptureDevice.Position, isCritical: Bool, isWarmOrHot: Bool = false, isFair: Bool = false) -> Bool {
         let (device, isExt) = discoverCamera(position: position)
         guard let device else { return false }
         usingExternalCamera = isExt
@@ -487,7 +478,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         paramLock.lock()
         let prefFps = preferredFps
         paramLock.unlock()
-        let targetFps = Self.effectiveSensorFps(preferred: prefFps, isCritical: isCritical, isWarmOrHot: isWarmOrHot)
+        let targetFps = Self.effectiveSensorFps(preferred: prefFps, isCritical: isCritical, isWarmOrHot: isWarmOrHot, isFair: isFair)
 
         // Chon dung format goc 8-bit 420v SDR (1280x720 / 1440x1080 / 1920x1080) -> Zero-Copy thang vao VideoToolbox, KHONG downscale CPU.
         if let bestFmt = selectBestFullFovHighFpsFormat(for: device, wantFps: Double(prefFps)) {
@@ -572,6 +563,16 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
             }
         }
         startMotionOrientationTracking()
+        // Tu dong tat gia toc ke sau 2.5s khi da khoa dung chieu ngang/doc (giong SloMoLive -> giam nhiet/pin trong luc live).
+        sessionQueue.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            guard let self else { return }
+            self.paramLock.lock()
+            let stillLive = self.isRunning && !self.isStandbyPaused
+            self.paramLock.unlock()
+            if stillLive {
+                self.stopMotionOrientationTracking()
+            }
+        }
 
         paramLock.lock()
         let curFocusMode = focusModeSetting
@@ -579,10 +580,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         let curBright = brightness
         paramLock.unlock()
         applyFocusLocked(device, mode: curFocusMode, lensPos: curLensPos)
-        let appliedHwEv = applyExposureBiasLocked(device, brightnessLevel: curBright)
-        paramLock.lock()
-        hardwareExposureBiasActive = appliedHwEv
-        paramLock.unlock()
+        _ = applyExposureBiasLocked(device, brightnessLevel: curBright)
 
         return true
     }
@@ -786,41 +784,17 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         return buf
     }
 
-    private func ensureNv12Pool(width: Int, height: Int) -> CVPixelBufferPool? {
-        if let pool = nv12Pool, poolWidth == width, poolHeight == height {
-            return pool
-        }
-        var pool: CVPixelBufferPool?
-        let pixelAttrs: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
-            kCVPixelBufferWidthKey as String: width,
-            kCVPixelBufferHeightKey as String: height,
-            kCVPixelBufferIOSurfacePropertiesKey as String: [:]
-        ]
-        CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, pixelAttrs as CFDictionary, &pool)
-        nv12Pool = pool
-        poolWidth = width
-        poolHeight = height
-        return pool
-    }
-
     // MARK: - AVCaptureVideoDataOutputSampleBufferDelegate (outputQueue)
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard let srcBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
         let now = ProcessInfo.processInfo.systemUptime
-        let w = CVPixelBufferGetWidth(srcBuffer)
-        let h = CVPixelBufferGetHeight(srcBuffer)
         paramLock.lock()
         let paused = isStandbyPaused || !isRunning
         let minInterval = minFrameIntervalSec
-        let curBrightness = brightness
-        let curIr = irLevel
-        let curSharpness = sharpness
-        let useHwEv = hardwareExposureBiasActive
         let sensorFps = currentSensorFps
-        // O che do 120fps: dung bo dem chan/le (lay 1 bo 1) de ra dung 60.00fps deu nhip (khong judder) ma van giu man trap 1/120s!
+        // O che do 120fps: dung bo dem chan/le (lay 1 bo 1) ra dung 60.00fps deu nhip ma van giu man trap 1/120s.
         sensorFrameCounter &+= 1
         let dropFor120To60 = (sensorFps > 65) && ((sensorFrameCounter & 1) == 1)
         let shouldDrop = paused || dropFor120To60 || (minInterval > 0 && (now - lastFrameSentUptime < minInterval))
@@ -834,61 +808,8 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
 
         if shouldDrop { return }
 
-        let ts = VideoCapturer.createTimeStampNs()
-        let swBrightness = useHwEv ? 0 : curBrightness
-
-        // Zero-Copy goc giong SloMoLive: KHONG downscale bilinear CPU khi o 60/120fps (chi xu ly khi co bo loc/do net).
-        let outW = w
-        let outH = h
-        if swBrightness == 0 && curIr == 0 && curSharpness == 0 {
-            // Fast path zero-copy: day thang NV12 420v tu cam bien vao VideoToolbox HW (0% CPU, sac net 100%!).
-            bufferCapturer.capture(srcBuffer, timeStampNs: ts, rotation: ._0)
-        } else if CVPixelBufferIsPlanar(srcBuffer),
-                  CVPixelBufferGetPlaneCount(srcBuffer) >= 2,
-                  let ws = irWorkspace {
-            if let pool = ensureNv12Pool(width: outW, height: outH) {
-                var outPb: CVPixelBuffer?
-                if CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &outPb) == kCVReturnSuccess,
-                   let dst = outPb {
-                    CVBufferPropagateAttachments(srcBuffer, dst)
-                    CVPixelBufferLockBaseAddress(srcBuffer, .readOnly)
-                    CVPixelBufferLockBaseAddress(dst, [])
-                    if let srcY = CVPixelBufferGetBaseAddressOfPlane(srcBuffer, 0),
-                       let srcUV = CVPixelBufferGetBaseAddressOfPlane(srcBuffer, 1),
-                       let dstY = CVPixelBufferGetBaseAddressOfPlane(dst, 0),
-                       let dstUV = CVPixelBufferGetBaseAddressOfPlane(dst, 1) {
-                        lv_ir_process_nv12_scaled(
-                            ws,
-                            srcY.assumingMemoryBound(to: UInt8.self),
-                            Int32(CVPixelBufferGetBytesPerRowOfPlane(srcBuffer, 0)),
-                            srcUV.assumingMemoryBound(to: UInt8.self),
-                            Int32(CVPixelBufferGetBytesPerRowOfPlane(srcBuffer, 1)),
-                            Int32(w),
-                            Int32(h),
-                            dstY.assumingMemoryBound(to: UInt8.self),
-                            Int32(CVPixelBufferGetBytesPerRowOfPlane(dst, 0)),
-                            dstUV.assumingMemoryBound(to: UInt8.self),
-                            Int32(CVPixelBufferGetBytesPerRowOfPlane(dst, 1)),
-                            Int32(outW),
-                            Int32(outH),
-                            Int32(swBrightness),
-                            Int32(curIr),
-                            Int32(curSharpness)
-                        )
-                    }
-                    CVPixelBufferUnlockBaseAddress(dst, [])
-                    CVPixelBufferUnlockBaseAddress(srcBuffer, .readOnly)
-                    bufferCapturer.capture(dst, timeStampNs: ts, rotation: ._0)
-                } else {
-                    bufferCapturer.capture(srcBuffer, timeStampNs: ts, rotation: ._0)
-                }
-            } else {
-                bufferCapturer.capture(srcBuffer, timeStampNs: ts, rotation: ._0)
-            }
-        } else {
-            bufferCapturer.capture(srcBuffer, timeStampNs: ts, rotation: ._0)
-        }
-
+        // 100% Zero-Copy Hardware Fast Path: day thang NV12 420v tu cam bien -> VideoToolbox H.264 (0% CPU loc anh -> sieu mat may!).
+        bufferCapturer.capture(srcBuffer, timeStampNs: VideoCapturer.createTimeStampNs(), rotation: ._0)
         pendingCont?.resume()
     }
 }

@@ -18,6 +18,7 @@ final class SessionStore: ObservableObject {
 
     @Published var batteryPercent: Int = -1
     @Published var thermalLabel: String = "Mát"
+    @Published var thermalIsFair = false
     @Published var thermalIsWarn = false
     @Published var thermalIsCritical = false
     @Published var cameraPosition: AVCaptureDevice.Position = .back
@@ -123,28 +124,33 @@ final class SessionStore: ObservableObject {
         switch ProcessInfo.processInfo.thermalState {
         case .nominal:
             thermalLabel = "Mát"
+            thermalIsFair = false
             thermalIsWarn = false
             thermalIsCritical = false
         case .fair:
             thermalLabel = "Ấm nhẹ"
+            thermalIsFair = true
             thermalIsWarn = false
             thermalIsCritical = false
         case .serious:
             thermalLabel = "Đang nóng"
+            thermalIsFair = false
             thermalIsWarn = true
             thermalIsCritical = false
         case .critical:
             thermalLabel = "Quá nhiệt"
+            thermalIsFair = false
             thermalIsWarn = true
             thermalIsCritical = true
         @unknown default:
             thermalLabel = "Ổn định"
+            thermalIsFair = false
             thermalIsWarn = false
             thermalIsCritical = false
         }
-        // Ha nhiet som de may KHONG bao gio nong giat: mat = 30fps, nong (.serious) = 24fps, qua nhiet (.critical) = 15fps.
+        // Ha nhiet som ngay tu muc .fair (60 -> 30fps), .serious (24fps), .critical (15fps) de may luon mat.
         if role == "publisher" && running {
-            cameraPipeline?.applyThermalMode(isCritical: thermalIsCritical, isWarmOrHot: thermalIsWarn)
+            cameraPipeline?.applyThermalMode(isCritical: thermalIsCritical, isWarmOrHot: thermalIsWarn, isFair: thermalIsFair)
         }
     }
 
@@ -507,9 +513,9 @@ final class SessionStore: ObservableObject {
 
             let liveRoom = Room(delegate: self)
             room = liveRoom
-            // 1 luong don H.264 @ 30/60fps (6.0 Mbps nhu mac dinh SloMoLive) + .maintainResolution: giu nguyen do net 100% goc, giu tron am thanh.
+            // 1 luong don H.264 @ 60fps Zero-Copy (3.5 Mbps) + .maintainResolution: du bit sac net cho 720p, giam manh nhiet SRTP/Radio, giu tron am thanh.
             let videoPublishOpts = VideoPublishOptions(
-                encoding: VideoEncoding(maxBitrate: 6_000_000, maxFps: 60),
+                encoding: VideoEncoding(maxBitrate: 3_500_000, maxFps: 60),
                 simulcast: false,
                 preferredCodec: .h264,
                 degradationPreference: .maintainResolution
@@ -536,7 +542,7 @@ final class SessionStore: ObservableObject {
             pipeline.setSharpness(Int(sharpnessLevel))
             pipeline.setFocus(mode: focusMode, positionPercent: Int(focusPosition))
             cameraPipeline = pipeline
-            let camStarted = await pipeline.start(position: cameraPosition, isCritical: thermalIsCritical, isWarmOrHot: thermalIsWarn)
+            let camStarted = await pipeline.start(position: cameraPosition, isCritical: thermalIsCritical, isWarmOrHot: thermalIsWarn, isFair: thermalIsFair)
             guard camStarted else {
                 throw NSError(domain: "LiveView", code: -1, userInfo: [NSLocalizedDescriptionKey: "Không khởi động được camera thiết bị"])
             }
