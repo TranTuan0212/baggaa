@@ -507,12 +507,12 @@ final class SessionStore: ObservableObject {
 
             let liveRoom = Room(delegate: self)
             room = liveRoom
-            // 1 luong don H.264 @ 30/60/120fps (5.5 Mbps) + maintainResolution: muot, du bit ca luc cu dong & mat may (zero-copy NV12).
+            // 1 luong don H.264 @ 30/60fps (3.0 Mbps) + .balanced: du bit cho 720x960 / 960x540, chong nghen uplink va chong ngat tieng.
             let videoPublishOpts = VideoPublishOptions(
-                encoding: VideoEncoding(maxBitrate: 5_500_000, maxFps: 120),
+                encoding: VideoEncoding(maxBitrate: 3_000_000, maxFps: 60),
                 simulcast: false,
                 preferredCodec: .h264,
-                degradationPreference: .maintainResolution
+                degradationPreference: .balanced
             )
             let roomOptions = RoomOptions(
                 defaultAudioCaptureOptions: AudioCaptureOptions(

@@ -113,8 +113,10 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     private(set) var activeDimensionsText: String = "4:3"
 
     override init() {
-        // Dat tran fps=120 o BufferCaptureOptions de cho phep chuyen nong 30 / 60 / 120 fps ma khong bi cat khung.
-        let opts = BufferCaptureOptions(dimensions: Dimensions(width: 1080, height: 1440), fps: 120)
+        // Khong cho AVCaptureSession chiem/ghi de AVAudioSession cua LiveKit mic khi doi FPS hay doi camera (tranh cam tieng!).
+        captureSession.automaticallyConfiguresApplicationAudioSession = false
+        // Dat fps=60 cho WebRTC (lot gon H.264 Level 4.0 tren moi trinh duyet Web, con 120fps giu man trap cam bien 1/120s).
+        let opts = BufferCaptureOptions(dimensions: Dimensions(width: 1080, height: 1440), fps: 60)
         let track = LocalVideoTrack.createBufferTrack(name: "live-video", source: .camera, options: opts)
         self.videoTrack = track
         self.bufferCapturer = track.capturer as! BufferCapturer
@@ -627,9 +629,9 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         }()
         let maxFov = poolForFov.map { $0.0.videoFieldOfView }.max() ?? 0
 
-        // 120fps: uu tien 720p (1280x720) sieu mat & du bit/pixel (neu cam truoc chi co 1080p@120 se tu lay 1080p@120).
-        // 30fps / 60fps: uu tien 4:3 full-FOV 1440x1080 sac net + Hardware Video HDR.
-        let idealArea = want120 ? (1280 * 720) : (1440 * 1080)
+        // 120fps: uu tien 720p (1280x720) sieu mat; 60fps: uu tien 960x720 / 1280x960 lot chuan H.264 Level 4.0;
+        // 30fps: uu tien 4:3 full-FOV 1440x1080 sac net + Hardware Video HDR.
+        let idealArea = want120 ? (1280 * 720) : (want60 ? (960 * 720) : (1440 * 1080))
         var bestFormat: AVCaptureDevice.Format?
         var bestScore = Int.min
 
@@ -795,10 +797,12 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         let curIr = irLevel
         let curSharpness = sharpness
         let useHwEv = hardwareExposureBiasActive
+        let prefFps = preferredFps
         let sensorFps = currentSensorFps
-        // Khi cam bien chay 1080p@120fps ma keo Do net > 0%: giu nguyen man trap 1/120s chong nhoe, nhung loc CPU o 60fps de sieu mat may.
-        let cpuCoolInterval: Double = (curSharpness > 0 && w * h > 1_000_000 && sensorFps > 65) ? (1.0 / 62.0) : 0.0
-        let effInterval = max(minInterval, cpuCoolInterval)
+        // O che do 120fps: giu cam bien quay 120fps (man trap cung 1/120s chong nhoe cu dong) nhung day len WebRTC dung 60fps
+        // de lot gon chuan H.264 Level 4.0 tren moi trinh duyet Web (khong lag/khong nghen tieng).
+        let webSmoothInterval: Double = (sensorFps > 65) ? (1.0 / 61.0) : 0.0
+        let effInterval = max(minInterval, webSmoothInterval)
         let shouldDrop = paused || (effInterval > 0 && (now - lastFrameSentUptime < effInterval))
         if !shouldDrop {
             lastFrameSentUptime = now
@@ -812,13 +816,27 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
 
         let ts = VideoCapturer.createTimeStampNs()
         let swBrightness = useHwEv ? 0 : curBrightness
-        if swBrightness == 0 && curIr == 0 && curSharpness == 0 {
-            // Fast path zero-copy: 0% tai CPU/GPU khi khong can xu ly phan mem (EV phan cung da chay ngay tren ISP)!
+
+        // O 60/120fps: giu canh dai <= 960 (VD 1080x1440 -> 720x960, 1920x1080 -> 960x540) de <= 162k MB/s (chuan H.264 Level 4.0, 0 lag tren Web).
+        var outW = w
+        var outH = h
+        if prefFps >= 60 {
+            let maxSide = max(w, h)
+            if maxSide > 960 {
+                let scale = 960.0 / Double(maxSide)
+                outW = max(320, Int((Double(w) * scale).rounded()) & ~1)
+                outH = max(240, Int((Double(h) * scale).rounded()) & ~1)
+            }
+        }
+        let needScale = (outW != w || outH != h)
+
+        if !needScale && swBrightness == 0 && curIr == 0 && curSharpness == 0 {
+            // Fast path zero-copy: 0% tai CPU/GPU khi khong can scale hay xu ly phan mem!
             bufferCapturer.capture(srcBuffer, timeStampNs: ts, rotation: ._0)
         } else if CVPixelBufferIsPlanar(srcBuffer),
                   CVPixelBufferGetPlaneCount(srcBuffer) >= 2,
                   let ws = irWorkspace {
-            if let pool = ensureNv12Pool(width: w, height: h) {
+            if let pool = ensureNv12Pool(width: outW, height: outH) {
                 var outPb: CVPixelBuffer?
                 if CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &outPb) == kCVReturnSuccess,
                    let dst = outPb {
@@ -829,18 +847,20 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                        let srcUV = CVPixelBufferGetBaseAddressOfPlane(srcBuffer, 1),
                        let dstY = CVPixelBufferGetBaseAddressOfPlane(dst, 0),
                        let dstUV = CVPixelBufferGetBaseAddressOfPlane(dst, 1) {
-                        lv_ir_process_nv12(
+                        lv_ir_process_nv12_scaled(
                             ws,
                             srcY.assumingMemoryBound(to: UInt8.self),
                             Int32(CVPixelBufferGetBytesPerRowOfPlane(srcBuffer, 0)),
                             srcUV.assumingMemoryBound(to: UInt8.self),
                             Int32(CVPixelBufferGetBytesPerRowOfPlane(srcBuffer, 1)),
+                            Int32(w),
+                            Int32(h),
                             dstY.assumingMemoryBound(to: UInt8.self),
                             Int32(CVPixelBufferGetBytesPerRowOfPlane(dst, 0)),
                             dstUV.assumingMemoryBound(to: UInt8.self),
                             Int32(CVPixelBufferGetBytesPerRowOfPlane(dst, 1)),
-                            Int32(w),
-                            Int32(h),
+                            Int32(outW),
+                            Int32(outH),
                             Int32(swBrightness),
                             Int32(curIr),
                             Int32(curSharpness)
