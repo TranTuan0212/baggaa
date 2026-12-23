@@ -90,8 +90,10 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     private var currentSensorFps: Int = 60
     private var sensorFrameCounter: UInt64 = 0
     private var brightness: Int = 0       // -100..+100 (map thang vao EV phan cung cam bien iPhone, 0% CPU)
-    private var focusModeSetting: String = "auto" // auto | near | far | manual
+    private var focusModeSetting: String = "auto" // auto | near | far | manual | lock
     private var manualLensPosition: Float = 0.5   // 0.0 (gan nhat) .. 1.0 (xa nhat)
+    private var focusPoint: CGPoint = CGPoint(x: 0.5, y: 0.5)
+    private var lastAutoFocusKickUptime: Double = 0
     private var minFrameIntervalSec: Double = 0.0
     private var lastFrameSentUptime: Double = 0
     private var isStandbyPaused = false
@@ -102,6 +104,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     private var hasCapturedFirstFrame = false
     private var firstFrameContinuation: CheckedContinuation<Void, Never>?
     private var interruptionObserver: NSObjectProtocol?
+    private var subjectAreaObserver: NSObjectProtocol?
 
     private(set) var usingExternalCamera = false
     private(set) var activeFps: Int = 60
@@ -129,10 +132,21 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         ) { [weak self] _ in
             self?.resumeIfNeededAfterForeground()
         }
+        // Kich xung lay net tuc thi ngay khi vat the moi vao khung (khong cho dung yen 0.5s nhu continuousAutoFocus mac dinh).
+        subjectAreaObserver = NotificationCenter.default.addObserver(
+            forName: .AVCaptureDeviceSubjectAreaDidChange,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.handleSubjectAreaDidChange()
+        }
     }
 
     deinit {
         if let obs = interruptionObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        if let obs = subjectAreaObserver {
             NotificationCenter.default.removeObserver(obs)
         }
         if motionManager.isAccelerometerActive {
@@ -293,10 +307,10 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         _ = level
     }
 
-    func setFocus(mode: String, positionPercent: Int? = nil) {
+    func setFocus(mode: String, positionPercent: Int? = nil, x: Double? = nil, y: Double? = nil) {
         let normalizedMode: String
         switch mode {
-        case "near", "far", "manual": normalizedMode = mode
+        case "near", "far", "manual", "lock": normalizedMode = mode
         default: normalizedMode = "auto"
         }
         paramLock.lock()
@@ -304,43 +318,110 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         if let pct = positionPercent {
             manualLensPosition = Float(max(0, min(100, pct))) / 100.0
         }
+        if let fx = x, let fy = y {
+            focusPoint = CGPoint(x: max(0.05, min(0.95, fx)), y: max(0.05, min(0.95, fy)))
+        } else if normalizedMode != "manual" && normalizedMode != "lock" {
+            focusPoint = CGPoint(x: 0.5, y: 0.5)
+        }
         let targetMode = focusModeSetting
         let targetPos = manualLensPosition
+        let targetPoint = focusPoint
         paramLock.unlock()
 
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            self.applyFocusLocked(self.currentDevice, mode: targetMode, lensPos: targetPos)
+            self.applyFocusLocked(self.currentDevice, mode: targetMode, lensPos: targetPos, point: targetPoint)
         }
     }
 
-    private func applyFocusLocked(_ device: AVCaptureDevice?, mode: String, lensPos: Float) {
+    private func handleSubjectAreaDidChange() {
+        let now = ProcessInfo.processInfo.systemUptime
+        paramLock.lock()
+        let shouldKick = isRunning && !isStandbyPaused && focusModeSetting != "manual" && focusModeSetting != "lock"
+        let mode = focusModeSetting
+        let pt = focusPoint
+        let elapsed = now - lastAutoFocusKickUptime
+        if shouldKick && elapsed >= 0.45 {
+            lastAutoFocusKickUptime = now
+        }
+        paramLock.unlock()
+        guard shouldKick && elapsed >= 0.45 else { return }
+
+        sessionQueue.async { [weak self] in
+            guard let self, let dev = self.currentDevice else { return }
+            self.kickInstantAutoFocusLocked(dev, point: pt, mode: mode)
+        }
+    }
+
+    private func applyFocusLocked(_ device: AVCaptureDevice?, mode: String, lensPos: Float, point: CGPoint = CGPoint(x: 0.5, y: 0.5)) {
         guard let device else { return }
         do {
             try device.lockForConfiguration()
-            defer { device.unlockForConfiguration() }
             if device.isSmoothAutoFocusSupported {
                 // Bat net nhanh tuc thi thay vi keo net cham kieu quay phim.
                 device.isSmoothAutoFocusEnabled = false
+            }
+            if mode == "lock" {
+                // Khoa cung dung vi tri thau kinh hien tai -> 0ms tre, dua vat vao la net san ngay lap tuc!
+                if device.isLockingFocusWithCustomLensPositionSupported {
+                    device.setFocusModeLocked(lensPosition: AVCaptureDevice.currentLensPosition, completionHandler: nil)
+                } else if device.isFocusModeSupported(.locked) {
+                    device.focusMode = .locked
+                }
+                device.unlockForConfiguration()
+                return
             }
             if mode == "manual" {
                 if device.isLockingFocusWithCustomLensPositionSupported {
                     let clamped = max(0.0, min(1.0, lensPos))
                     device.setFocusModeLocked(lensPosition: clamped, completionHandler: nil)
                 }
+                device.unlockForConfiguration()
+                return
+            }
+            if device.isAutoFocusRangeRestrictionSupported {
+                switch mode {
+                case "near": device.autoFocusRangeRestriction = .near
+                case "far": device.autoFocusRangeRestriction = .far
+                default: device.autoFocusRangeRestriction = .none
+                }
+            }
+            device.unlockForConfiguration()
+            kickInstantAutoFocusLocked(device, point: point, mode: mode)
+        } catch {}
+    }
+
+    /// Kich xung .autoFocus chu dong ngay tai tam/diem cham (tat smooth AF) de mo-to bat net tuc thi <150ms,
+    /// sau 0.35s tra ve .continuousAutoFocus de tiep tuc bam net.
+    private func kickInstantAutoFocusLocked(_ device: AVCaptureDevice, point: CGPoint, mode: String) {
+        do {
+            try device.lockForConfiguration()
+            if device.isSmoothAutoFocusSupported {
+                device.isSmoothAutoFocusEnabled = false
+            }
+            if device.isFocusPointOfInterestSupported {
+                device.focusPointOfInterest = point
+            }
+            if device.isFocusModeSupported(.autoFocus) {
+                device.focusMode = .autoFocus
+                device.unlockForConfiguration()
+                sessionQueue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                    guard let self, let dev = self.currentDevice, dev === device else { return }
+                    self.paramLock.lock()
+                    let stillAuto = self.isRunning && !self.isStandbyPaused && self.focusModeSetting == mode && mode != "manual" && mode != "lock"
+                    self.paramLock.unlock()
+                    guard stillAuto, dev.isFocusModeSupported(.continuousAutoFocus) else { return }
+                    do {
+                        try dev.lockForConfiguration()
+                        dev.focusMode = .continuousAutoFocus
+                        dev.unlockForConfiguration()
+                    } catch {}
+                }
+            } else if device.isFocusModeSupported(.continuousAutoFocus) {
+                device.focusMode = .continuousAutoFocus
+                device.unlockForConfiguration()
             } else {
-                if device.isAutoFocusRangeRestrictionSupported {
-                    switch mode {
-                    case "near": device.autoFocusRangeRestriction = .near
-                    case "far": device.autoFocusRangeRestriction = .far
-                    default: device.autoFocusRangeRestriction = .none
-                    }
-                }
-                if device.isFocusModeSupported(.continuousAutoFocus) {
-                    device.focusMode = .continuousAutoFocus
-                } else if device.isFocusModeSupported(.autoFocus) {
-                    device.focusMode = .autoFocus
-                }
+                device.unlockForConfiguration()
             }
         } catch {}
     }

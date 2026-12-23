@@ -1099,14 +1099,17 @@ final class SessionStore: ObservableObject {
         case "SET_FOCUS":
             let mode = (obj["mode"] as? String) ?? "auto"
             let pos = (obj["position"] as? NSNumber)?.intValue
+            let fx = (obj["x"] as? NSNumber)?.doubleValue
+            let fy = (obj["y"] as? NSNumber)?.doubleValue
             focusMode = mode
             if let pos { focusPosition = Double(max(0, min(100, pos))) }
-            cameraPipeline?.setFocus(mode: mode, positionPercent: pos)
+            cameraPipeline?.setFocus(mode: mode, positionPercent: pos, x: fx, y: fy)
             switch mode {
             case "near": statusText = "Lấy nét: Cự ly gần"
             case "far": statusText = "Lấy nét: Cự ly xa"
             case "manual": statusText = "Lấy nét tay: \(Int(focusPosition))%"
-            default: statusText = "Lấy nét: Tự động"
+            case "lock": statusText = "Lấy nét: 🔒 Đã khóa nét (0ms)"
+            default: statusText = (fx != nil) ? "Lấy nét tức thì tại điểm chạm" : "Lấy nét: Tự động tức thì"
             }
         case "FLASH":
             let enabled = (obj["enabled"] as? Bool) ?? false
