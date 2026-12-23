@@ -200,24 +200,6 @@ struct PublisherView: View {
                                 .foregroundColor(Color(hex: 0x8CD2FF))
                                 .frame(minWidth: 36)
                         }
-
-                        HStack(spacing: 6) {
-                            ForEach([30, 60, 120], id: \.self) { fps in
-                                Button("\(fps)fps") {
-                                    store.applyLocalPublisherFps(fps)
-                                }
-                                .font(.system(size: 12.5, weight: .bold))
-                                .frame(maxWidth: .infinity, minHeight: 34)
-                                .background(
-                                    Group {
-                                        if store.targetFps == fps { LVTheme.primaryGradient }
-                                        else { Color(hex: 0x162940) }
-                                    }
-                                )
-                                .foregroundColor(.white)
-                                .cornerRadius(9)
-                            }
-                        }
                     }
                     .padding(14)
                     .background(LVTheme.cardBg)

@@ -18,7 +18,6 @@ final class SessionStore: ObservableObject {
 
     @Published var batteryPercent: Int = -1
     @Published var thermalLabel: String = "Mát"
-    @Published var thermalIsFair = false
     @Published var thermalIsWarn = false
     @Published var thermalIsCritical = false
     @Published var cameraPosition: AVCaptureDevice.Position = .back
@@ -40,24 +39,16 @@ final class SessionStore: ObservableObject {
         return telemetryByPublisher[activePublisher]
     }
     @Published var brightnessLevel: Double = 0
-    @Published var filterLevel: Double = 0
+    @Published var filterLevel: Double = 45
     @Published var sharpnessLevel: Double = 0
-    @Published var focusMode: String = "near"
-    @Published var focusPosition: Double = {
-        if let saved = UserDefaults.standard.object(forKey: "lv_ios_manual_lens_pos") as? NSNumber {
-            return Double(max(0, min(100, Int(round(saved.floatValue * 100.0)))))
-        }
-        return 72
-    }()
-    @Published var targetFps: Int = 30
+    @Published var focusMode: String = "auto"
+    @Published var focusPosition: Double = 50
 
     private var token = ""
     private var publisherSessionId = ""
     private var handledCommandIds = Set<String>()
     private var room: Room?
     private var cameraPipeline: CameraBufferPipeline?
-    private var publishedVideoTrack: LocalTrackPublication?
-    private var fpsSwitchTask: Task<Void, Never>?
     private let haptics = HapticFeedbackPlayer()
     private var userStoppedManually = false
     private var heartbeatTask: Task<Void, Never>?
@@ -131,33 +122,28 @@ final class SessionStore: ObservableObject {
         switch ProcessInfo.processInfo.thermalState {
         case .nominal:
             thermalLabel = "Mát"
-            thermalIsFair = false
             thermalIsWarn = false
             thermalIsCritical = false
         case .fair:
             thermalLabel = "Ấm nhẹ"
-            thermalIsFair = true
             thermalIsWarn = false
             thermalIsCritical = false
         case .serious:
             thermalLabel = "Đang nóng"
-            thermalIsFair = false
             thermalIsWarn = true
             thermalIsCritical = false
         case .critical:
             thermalLabel = "Quá nhiệt"
-            thermalIsFair = false
             thermalIsWarn = true
             thermalIsCritical = true
         @unknown default:
             thermalLabel = "Ổn định"
-            thermalIsFair = false
             thermalIsWarn = false
             thermalIsCritical = false
         }
-        // Ha nhiet som ngay tu muc .fair (60 -> 30fps), .serious (24fps), .critical (15fps) de may luon mat.
+        // Ha nhiet som de may KHONG bao gio nong giat: mat = 30fps, nong (.serious) = 24fps, qua nhiet (.critical) = 15fps.
         if role == "publisher" && running {
-            cameraPipeline?.applyThermalMode(isCritical: thermalIsCritical, isWarmOrHot: thermalIsWarn, isFair: thermalIsFair)
+            cameraPipeline?.applyThermalMode(isCritical: thermalIsCritical, isWarmOrHot: thermalIsWarn)
         }
     }
 
@@ -409,8 +395,6 @@ final class SessionStore: ObservableObject {
             isAuthenticated = false
         }
 
-        fpsSwitchTask?.cancel(); fpsSwitchTask = nil
-        publishedVideoTrack = nil
         cameraPipeline?.stop()
         cameraPipeline = nil
 
@@ -495,18 +479,6 @@ final class SessionStore: ObservableObject {
         }
     }
 
-    private func makeVideoPublishOptions(for fps: Int) -> VideoPublishOptions {
-        let outFps = (fps <= 40) ? 30 : 60
-        // 2.2 Mbps @ 30fps / 2.6 Mbps @ 60fps + .maintainResolution: khoa cung net 720x1280 (khong tut ve 540x960 gay mo long dia).
-        let maxBitrate = (outFps <= 30) ? 2_200_000 : 2_600_000
-        return VideoPublishOptions(
-            encoding: VideoEncoding(maxBitrate: maxBitrate, maxFps: outFps),
-            simulcast: false,
-            preferredCodec: .h264,
-            degradationPreference: .maintainResolution
-        )
-    }
-
     func startPublisher() async {
         userStoppedManually = false
         reconnectTask?.cancel(); reconnectTask = nil
@@ -534,7 +506,13 @@ final class SessionStore: ObservableObject {
 
             let liveRoom = Room(delegate: self)
             room = liveRoom
-            let videoPublishOpts = makeVideoPublishOptions(for: targetFps)
+            // 1 luong don H.264 @ 30fps (2.4 Mbps) + maintainResolution: giu sac net tuyet doi (khong tu ha do phan giải gay nhoe) ma van mat may.
+            let videoPublishOpts = VideoPublishOptions(
+                encoding: VideoEncoding(maxBitrate: 2_400_000, maxFps: 30),
+                simulcast: false,
+                preferredCodec: .h264,
+                degradationPreference: .maintainResolution
+            )
             let roomOptions = RoomOptions(
                 defaultAudioCaptureOptions: AudioCaptureOptions(
                     echoCancellation: false,
@@ -544,7 +522,7 @@ final class SessionStore: ObservableObject {
                 defaultVideoPublishOptions: videoPublishOpts,
                 defaultAudioPublishOptions: AudioPublishOptions(
                     encoding: .presetSpeech,
-                    dtx: true
+                    dtx: false
                 ),
                 dynacast: true,
                 suspendLocalVideoTracksInBackground: false
@@ -552,18 +530,16 @@ final class SessionStore: ObservableObject {
             try await liveRoom.connect(url: claim.url, token: claim.token, roomOptions: roomOptions)
             _ = try await liveRoom.localParticipant.setMicrophone(enabled: true)
 
-            let pipeline = CameraBufferPipeline(initialFps: targetFps)
-            pipeline.setBrightness(Int(brightnessLevel))
-            pipeline.setIrLevel(Int(filterLevel))
+            let pipeline = CameraBufferPipeline()
             pipeline.setSharpness(Int(sharpnessLevel))
             pipeline.setFocus(mode: focusMode, positionPercent: Int(focusPosition))
             cameraPipeline = pipeline
-            let camStarted = await pipeline.start(position: cameraPosition, isCritical: thermalIsCritical, isWarmOrHot: thermalIsWarn, isFair: thermalIsFair)
+            let camStarted = await pipeline.start(position: cameraPosition, isCritical: thermalIsCritical)
             guard camStarted else {
                 throw NSError(domain: "LiveView", code: -1, userInfo: [NSLocalizedDescriptionKey: "Không khởi động được camera thiết bị"])
             }
             usingExternalCamera = pipeline.usingExternalCamera
-            publishedVideoTrack = try await liveRoom.localParticipant.publish(
+            _ = try await liveRoom.localParticipant.publish(
                 videoTrack: pipeline.videoTrack,
                 options: videoPublishOpts
             )
@@ -617,63 +593,6 @@ final class SessionStore: ObservableObject {
         let clamped = max(0, min(100, level))
         sharpnessLevel = Double(clamped)
         cameraPipeline?.setSharpness(clamped)
-    }
-
-    func applyLocalPublisherFps(_ fps: Int) {
-        switchPublisherFps(fps)
-    }
-
-    private func switchPublisherFps(_ rawFps: Int) {
-        let normalized = (rawFps >= 100) ? 120 : ((rawFps <= 40) ? 30 : 60)
-        let oldOutFps = (targetFps <= 40) ? 30 : 60
-        let newOutFps = (normalized <= 40) ? 30 : 60
-        targetFps = normalized
-        statusText = "Tốc độ khung hình: \(normalized) fps"
-
-        guard role == "publisher", running, let liveRoom = room else { return }
-        if oldOutFps == newOutFps {
-            // Chuyen 60 <-> 120 (cung dau ra 60fps) -> doi tai cho khong can republish.
-            cameraPipeline?.setTargetFps(normalized)
-            return
-        }
-
-        // Chuyen giua 30 <-> 60/120: dung han camera cu -> unpublish track cu -> tao pipeline & publish moi (khong ngat mic).
-        fpsSwitchTask?.cancel()
-        fpsSwitchTask = Task { [weak self] in
-            guard let self else { return }
-            if let oldPipeline = self.cameraPipeline {
-                self.cameraPipeline = nil
-                await oldPipeline.stopAndWait()
-            }
-            if let oldPub = self.publishedVideoTrack {
-                self.publishedVideoTrack = nil
-                try? await liveRoom.localParticipant.unpublish(publication: oldPub)
-            }
-            guard !Task.isCancelled, self.running, self.role == "publisher", self.room === liveRoom else { return }
-
-            let newPipeline = CameraBufferPipeline(initialFps: normalized)
-            newPipeline.setBrightness(Int(self.brightnessLevel))
-            newPipeline.setIrLevel(Int(self.filterLevel))
-            newPipeline.setSharpness(Int(self.sharpnessLevel))
-            newPipeline.setFocus(mode: self.focusMode, positionPercent: Int(self.focusPosition))
-            self.cameraPipeline = newPipeline
-            let ok = await newPipeline.start(
-                position: self.cameraPosition,
-                isCritical: self.thermalIsCritical,
-                isWarmOrHot: self.thermalIsWarn,
-                isFair: self.thermalIsFair
-            )
-            guard ok, !Task.isCancelled, self.running, self.room === liveRoom else { return }
-            if self.standbyPaused {
-                newPipeline.pauseForStandby()
-            }
-            let opts = self.makeVideoPublishOptions(for: normalized)
-            self.publishedVideoTrack = try? await liveRoom.localParticipant.publish(
-                videoTrack: newPipeline.videoTrack,
-                options: opts
-            )
-            self.statusText = "Tốc độ khung hình: \(normalized) fps (\(newPipeline.activeDimensionsText))"
-        }
     }
 
     private func evaluatePublisherStandby() {
@@ -899,12 +818,6 @@ final class SessionStore: ObservableObject {
         }
     }
 
-    func selectViewerFps(_ fps: Int) {
-        let normalized = (fps >= 100) ? 120 : ((fps <= 40) ? 30 : 60)
-        targetFps = normalized
-        sendCommand("SET_FPS", details: ["fps": normalized])
-    }
-
     func queueViewerFocusPosition(_ pos: Int) {
         focusMode = "manual"
         let clamped = max(0, min(100, pos))
@@ -933,8 +846,6 @@ final class SessionStore: ObservableObject {
     }
 
     private func disconnectRoomOnly() async {
-        fpsSwitchTask?.cancel(); fpsSwitchTask = nil
-        publishedVideoTrack = nil
         cameraPipeline?.stop()
         cameraPipeline = nil
         if let active = room {
@@ -1088,12 +999,10 @@ final class SessionStore: ObservableObject {
             statusText = "Đã nhận R4 (4 nhịp)"
         case "SET_BRIGHTNESS":
             let level = (obj["brightness"] as? NSNumber)?.intValue ?? 0
-            brightnessLevel = Double(max(-100, min(100, level)))
             cameraPipeline?.setBrightness(level)
             statusText = "Độ sáng khung hình: \(level)"
         case "SET_IR_LEVEL":
-            let level = max(0, min(100, (obj["level"] as? NSNumber)?.intValue ?? 0))
-            filterLevel = Double(level)
+            let level = (obj["level"] as? NSNumber)?.intValue ?? 0
             cameraPipeline?.setIrLevel(level)
             statusText = "Bộ lọc hình ảnh: \(level)%"
         case "SET_SHARPNESS":
@@ -1101,23 +1010,17 @@ final class SessionStore: ObservableObject {
             sharpnessLevel = Double(level)
             cameraPipeline?.setSharpness(level)
             statusText = "Độ nét hình ảnh: \(level)%"
-        case "SET_FPS":
-            let raw = (obj["fps"] as? NSNumber)?.intValue ?? 60
-            switchPublisherFps(raw)
         case "SET_FOCUS":
             let mode = (obj["mode"] as? String) ?? "auto"
             let pos = (obj["position"] as? NSNumber)?.intValue
-            let fx = (obj["x"] as? NSNumber)?.doubleValue
-            let fy = (obj["y"] as? NSNumber)?.doubleValue
             focusMode = mode
             if let pos { focusPosition = Double(max(0, min(100, pos))) }
-            cameraPipeline?.setFocus(mode: mode, positionPercent: pos, x: fx, y: fy)
+            cameraPipeline?.setFocus(mode: mode, positionPercent: pos)
             switch mode {
             case "near": statusText = "Lấy nét: Cự ly gần"
             case "far": statusText = "Lấy nét: Cự ly xa"
             case "manual": statusText = "Lấy nét tay: \(Int(focusPosition))%"
-            case "lock": statusText = "Lấy nét: 🔒 Đã khóa nét (0ms)"
-            default: statusText = (fx != nil) ? "Lấy nét tức thì tại điểm chạm" : "Lấy nét: Tự động tức thì"
+            default: statusText = "Lấy nét: Tự động"
             }
         case "FLASH":
             let enabled = (obj["enabled"] as? Bool) ?? false
