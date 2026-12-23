@@ -1,7 +1,6 @@
 import AVFoundation
 import AudioToolbox
 import CoreHaptics
-import CoreImage
 import CoreMedia
 import CoreMotion
 import CoreVideo
@@ -78,7 +77,6 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     private let captureSession = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "com.liveview.stream.camera.session", qos: .userInitiated)
     private let outputQueue = DispatchQueue(label: "com.liveview.stream.camera.output", qos: .userInitiated)
-    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let paramLock = NSLock()
 
     private var currentDevice: AVCaptureDevice?
@@ -86,12 +84,10 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     private var videoOutput: AVCaptureVideoDataOutput?
     private let motionManager = CMMotionManager()
     private var currentVideoOrientation: AVCaptureVideoOrientation = .portrait
-    private var pixelBufferPool: CVPixelBufferPool?
+    private var nv12Pool: CVPixelBufferPool?
     private var poolWidth = 0
     private var poolHeight = 0
-    private var emaP5: Double = -1.0
-    private var emaP50: Double = -1.0
-    private var emaP95: Double = -1.0
+    private var irWorkspace: OpaquePointer? = lv_ir_ws_create()
 
     private var desiredPosition: AVCaptureDevice.Position = .back
     private var brightness: Int = 0       // -100..+100
@@ -142,6 +138,10 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
             if session.isRunning {
                 session.stopRunning()
             }
+        }
+        if let ws = irWorkspace {
+            lv_ir_ws_destroy(ws)
+            irWorkspace = nil
         }
     }
 
@@ -645,20 +645,19 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         return buf
     }
 
-    private func ensureBgraPool(width: Int, height: Int) -> CVPixelBufferPool? {
-        if let pool = pixelBufferPool, poolWidth == width, poolHeight == height {
+    private func ensureNv12Pool(width: Int, height: Int) -> CVPixelBufferPool? {
+        if let pool = nv12Pool, poolWidth == width, poolHeight == height {
             return pool
         }
         var pool: CVPixelBufferPool?
         let pixelAttrs: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
+            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
             kCVPixelBufferWidthKey as String: width,
             kCVPixelBufferHeightKey as String: height,
-            kCVPixelBufferMetalCompatibilityKey as String: true,
             kCVPixelBufferIOSurfacePropertiesKey as String: [:]
         ]
         CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, pixelAttrs as CFDictionary, &pool)
-        pixelBufferPool = pool
+        nv12Pool = pool
         poolWidth = width
         poolHeight = height
         return pool
@@ -689,88 +688,43 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
 
         let ts = VideoCapturer.createTimeStampNs()
         if curBrightness == 0 && curIr == 0 && curSharpness == 0 {
-            // Fast path zero-copy: KHONG cham GPU/CoreImage khi mac dinh!
+            // Fast path zero-copy: 0% tai CPU/GPU khi mac dinh!
             bufferCapturer.capture(srcBuffer, timeStampNs: ts, rotation: ._0)
-        } else {
+        } else if CVPixelBufferIsPlanar(srcBuffer),
+                  CVPixelBufferGetPlaneCount(srcBuffer) >= 2,
+                  let ws = irWorkspace {
             let w = CVPixelBufferGetWidth(srcBuffer)
             let h = CVPixelBufferGetHeight(srcBuffer)
-            if let pool = ensureBgraPool(width: w, height: h) {
+            if let pool = ensureNv12Pool(width: w, height: h) {
                 var outPb: CVPixelBuffer?
                 if CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &outPb) == kCVReturnSuccess,
                    let dst = outPb {
-                    let ciInput = CIImage(cvPixelBuffer: srcBuffer)
-                    let extent = ciInput.extent
-                    var working: CIImage = ciInput
-
-                    if curSharpness > 0 {
-                        let s = Float(curSharpness) / 100.0
-                        // 1) Auto-Levels toan khung (P5/P50/P95, bo qua nen den <= 8 & dom loa >= 245) + EMA muot:
-                        // Chay TRUOC CIColorControls de giu tron chi tiet, tach trang ra trang / den ra den dong deu du xa hay gan.
-                        let (p5Norm, p50Norm, p95Norm) = computeSmoothedTonePercentiles(srcBuffer)
-                        if let tone = CIFilter(name: "CIToneCurve") {
-                            let blend = CGFloat(s)
-                            let target1: CGFloat = max(0.03, p5Norm * 0.25)
-                            let target2: CGFloat = 0.50
-                            let target3: CGFloat = min(0.97, 1.0 - (1.0 - p95Norm) * 0.25)
-                            tone.setValue(working, forKey: kCIInputImageKey)
-                            tone.setValue(CIVector(x: 0.0, y: 0.0), forKey: "inputPoint0")
-                            tone.setValue(CIVector(x: p5Norm, y: p5Norm + (target1 - p5Norm) * blend), forKey: "inputPoint1")
-                            tone.setValue(CIVector(x: p50Norm, y: p50Norm + (target2 - p50Norm) * blend), forKey: "inputPoint2")
-                            tone.setValue(CIVector(x: p95Norm, y: p95Norm + (target3 - p95Norm) * blend), forKey: "inputPoint3")
-                            tone.setValue(CIVector(x: 1.0, y: 1.0), forKey: "inputPoint4")
-                            if let outImg = tone.outputImage {
-                                working = outImg
-                            }
-                        }
+                    CVBufferPropagateAttachments(srcBuffer, dst)
+                    CVPixelBufferLockBaseAddress(srcBuffer, .readOnly)
+                    CVPixelBufferLockBaseAddress(dst, [])
+                    if let srcY = CVPixelBufferGetBaseAddressOfPlane(srcBuffer, 0),
+                       let srcUV = CVPixelBufferGetBaseAddressOfPlane(srcBuffer, 1),
+                       let dstY = CVPixelBufferGetBaseAddressOfPlane(dst, 0),
+                       let dstUV = CVPixelBufferGetBaseAddressOfPlane(dst, 1) {
+                        lv_ir_process_nv12(
+                            ws,
+                            srcY.assumingMemoryBound(to: UInt8.self),
+                            Int32(CVPixelBufferGetBytesPerRowOfPlane(srcBuffer, 0)),
+                            srcUV.assumingMemoryBound(to: UInt8.self),
+                            Int32(CVPixelBufferGetBytesPerRowOfPlane(srcBuffer, 1)),
+                            dstY.assumingMemoryBound(to: UInt8.self),
+                            Int32(CVPixelBufferGetBytesPerRowOfPlane(dst, 0)),
+                            dstUV.assumingMemoryBound(to: UInt8.self),
+                            Int32(CVPixelBufferGetBytesPerRowOfPlane(dst, 1)),
+                            Int32(w),
+                            Int32(h),
+                            Int32(curBrightness),
+                            Int32(curIr),
+                            Int32(curSharpness)
+                        )
                     }
-
-                    if curBrightness != 0 || curIr != 0,
-                       let colorFilter = CIFilter(name: "CIColorControls") {
-                        let normBright = Float(curBrightness) / 250.0
-                        // Chi giu khong mau & chinh sang o CIColorControls (KHONG nhan contrast tuyen tinh gay den kit vung xa).
-                        let normContrast: Float = (curIr > 0 && curIr < 25) ? Float(0.5 + Double(curIr) / 50.0) : 1.0
-                        let normSat: Float = curIr > 0 ? 0.0 : 1.0
-                        colorFilter.setValue(working, forKey: kCIInputImageKey)
-                        colorFilter.setValue(normBright, forKey: kCIInputBrightnessKey)
-                        colorFilter.setValue(normContrast, forKey: kCIInputContrastKey)
-                        colorFilter.setValue(normSat, forKey: kCIInputSaturationKey)
-                        if let outImg = colorFilter.outputImage {
-                            working = outImg
-                        }
-                    }
-
-                    // Dual-band IR curve (Shadow-Lift + Highlight Separation): keo Loc len 70-85% van thay ro vung toi o xa,
-                    // dong thoi keo gian manh vung sang 0.50..0.75 de tach bach cac hinh tron nhat o gan.
-                    if curIr >= 25, let irCurve = CIFilter(name: "CIToneCurve") {
-                        let irT = CGFloat(min(100, max(0, curIr))) / 100.0
-                        irCurve.setValue(working, forKey: kCIInputImageKey)
-                        irCurve.setValue(CIVector(x: 0.0, y: 0.0), forKey: "inputPoint0")
-                        irCurve.setValue(CIVector(x: 0.25, y: 0.25 - 0.03 * irT), forKey: "inputPoint1")
-                        irCurve.setValue(CIVector(x: 0.50, y: 0.50 - 0.07 * irT), forKey: "inputPoint2")
-                        irCurve.setValue(CIVector(x: 0.75, y: 0.75 + 0.13 * irT), forKey: "inputPoint3")
-                        irCurve.setValue(CIVector(x: 1.0, y: 1.0), forKey: "inputPoint4")
-                        if let outImg = irCurve.outputImage {
-                            working = outImg
-                        }
-                    }
-
-                    if curSharpness > 0 {
-                        let s = Float(curSharpness) / 100.0
-                        // 2) Lam net kenh do choi Y nhe, sach nhieu (khong dung CIUnsharpMask radius lon gay halo/lech xa gan).
-                        if let sharpFilter = CIFilter(name: "CISharpenLuminance") {
-                            let sharpVal = s * 1.4
-                            let radiusVal = Float(1.2 + Double(s) * 0.6)
-                            sharpFilter.setValue(working, forKey: kCIInputImageKey)
-                            sharpFilter.setValue(sharpVal, forKey: kCIInputSharpnessKey)
-                            sharpFilter.setValue(radiusVal, forKey: kCIInputRadiusKey)
-                            if let outImg = sharpFilter.outputImage {
-                                working = outImg
-                            }
-                        }
-                        working = working.cropped(to: extent)
-                    }
-
-                    ciContext.render(working, to: dst)
+                    CVPixelBufferUnlockBaseAddress(dst, [])
+                    CVPixelBufferUnlockBaseAddress(srcBuffer, .readOnly)
                     bufferCapturer.capture(dst, timeStampNs: ts, rotation: ._0)
                 } else {
                     bufferCapturer.capture(srcBuffer, timeStampNs: ts, rotation: ._0)
@@ -778,67 +732,10 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
             } else {
                 bufferCapturer.capture(srcBuffer, timeStampNs: ts, rotation: ._0)
             }
+        } else {
+            bufferCapturer.capture(srcBuffer, timeStampNs: ts, rotation: ._0)
         }
 
         pendingCont?.resume()
-    }
-
-    private func computeSmoothedTonePercentiles(_ pixelBuffer: CVPixelBuffer) -> (CGFloat, CGFloat, CGFloat) {
-        guard CVPixelBufferIsPlanar(pixelBuffer),
-              CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else {
-            return (0.20, 0.50, 0.80)
-        }
-        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else {
-            return (0.20, 0.50, 0.80)
-        }
-        let w = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
-        let h = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
-        let rowBytes = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
-        let ptr = base.assumingMemoryBound(to: UInt8.self)
-
-        var hist = [Int](repeating: 0, count: 256)
-        var total = 0
-        let step = 8
-        var y = 0
-        while y < h {
-            let row = ptr.advanced(by: y * rowBytes)
-            var x = 0
-            while x < w {
-                let v = Int(row[x])
-                if v > 8 && v < 245 {
-                    hist[v] += 1
-                    total += 1
-                }
-                x += step
-            }
-            y += step
-        }
-        guard total >= 40 else { return (0.20, 0.50, 0.80) }
-
-        func pct(_ p: Double) -> Double {
-            let target = max(1, Int(Double(total) * p))
-            var acc = 0
-            for v in 9...244 {
-                acc += hist[v]
-                if acc >= target { return Double(v) / 255.0 }
-            }
-            return 0.50
-        }
-
-        let rawP5 = pct(0.05)
-        let rawP50 = pct(0.50)
-        let rawP95 = pct(0.95)
-        if emaP5 < 0 {
-            emaP5 = rawP5; emaP50 = rawP50; emaP95 = rawP95
-        } else {
-            emaP5 += (rawP5 - emaP5) * 0.25
-            emaP50 += (rawP50 - emaP50) * 0.25
-            emaP95 += (rawP95 - emaP95) * 0.25
-        }
-        let p5 = max(0.04, min(0.45, emaP5))
-        let p95 = max(p5 + 0.14, min(0.96, emaP95))
-        let p50 = max(p5 + 0.05, min(p95 - 0.05, emaP50))
-        return (CGFloat(p5), CGFloat(p50), CGFloat(p95))
     }
 }
