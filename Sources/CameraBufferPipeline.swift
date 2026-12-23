@@ -93,7 +93,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     private var brightness: Int = 0       // -100..+100
     private var irLevel: Int = 0          // 0..100
     private var sharpness: Int = 0        // 0..100 (CISharpenLuminance + CIUnsharpMask GPU Metal)
-    private var focusModeSetting: String = "auto" // auto | near | far | manual
+    private var focusModeSetting: String = "near" // near (mac dinh tam tay) | auto | far | manual
     private var manualLensPosition: Float = 0.5   // 0.0 (gan nhat) .. 1.0 (xa nhat)
     private var minFrameIntervalSec: Double = 0.0
     private var lastFrameSentUptime: Double = 0
@@ -234,6 +234,9 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         do {
             try device.lockForConfiguration()
             defer { device.unlockForConfiguration() }
+            if device.isSmoothAutoFocusSupported {
+                device.isSmoothAutoFocusEnabled = false
+            }
             if mode == "manual" {
                 if device.isLockingFocusWithCustomLensPositionSupported {
                     let clamped = max(0.0, min(1.0, lensPos))
@@ -423,6 +426,21 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                     device.activeVideoMinFrameDuration = duration
                     device.activeVideoMaxFrameDuration = duration
                     activeFps = applied
+                }
+                if device.isSmoothAutoFocusSupported {
+                    device.isSmoothAutoFocusEnabled = false
+                }
+                if device.isLowLightBoostSupported {
+                    device.automaticallyEnablesLowLightBoostWhenAvailable = false
+                }
+                // Gioi han tran man trap 1/80s (12.5ms) de giam nhoe chuyen dong khi dua luot nhanh,
+                // nhung VAN de Apple AE tu can sang goc (khong doi chat anh v2.3.46).
+                let targetMaxExp = CMTime(value: 1, timescale: 80)
+                let minExp = bestFmt.minExposureDuration
+                let maxExp = bestFmt.maxExposureDuration
+                if minExp.isNumeric && maxExp.isNumeric {
+                    let clampedExp = CMTimeMaximum(minExp, CMTimeMinimum(maxExp, targetMaxExp))
+                    device.activeMaxExposureDuration = clampedExp
                 }
                 let d = CMVideoFormatDescriptionGetDimensions(bestFmt.formatDescription)
                 activeDimensionsText = "\(d.height)×\(d.width)"
