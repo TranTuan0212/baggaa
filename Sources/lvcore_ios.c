@@ -240,6 +240,11 @@ struct LvIrWorkspace {
     int cached_bright;
     int cached_ir;
     uint8_t color_lut[256];
+
+    double ema_p5;
+    double ema_p50;
+    double ema_p95;
+    uint8_t final_lut[256];
 };
 
 __attribute__((visibility("hidden")))
@@ -249,6 +254,9 @@ LvIrWorkspace *lv_ir_ws_create(void) {
         ws->cached_sharp = -1;
         ws->cached_bright = 9999;
         ws->cached_ir = -1;
+        ws->ema_p5 = -1.0;
+        ws->ema_p50 = -1.0;
+        ws->ema_p95 = -1.0;
     }
     return ws;
 }
@@ -366,6 +374,93 @@ static void lv_ir_ensure_clarity_lut(LvIrWorkspace *ws, int sharpness) {
         double sc = x * x * (3.0 - 2.0 * x);
         int v = (int)((x + (sc - x) * s_blend) * 255.0 + 0.5);
         ws->s_lut[i] = (uint8_t)lv_clamp_i(v, 0, 255);
+    }
+}
+
+static void lv_ir_build_fused_lut(
+    LvIrWorkspace *ws, const int32_t *small_buf, int dw, int dh, int sharpness
+) {
+    int hist[256];
+    memset(hist, 0, sizeof(hist));
+    int total = 0;
+    for (int y = 0; y < dh; y += 2) {
+        const int32_t *row = small_buf + (size_t)y * (size_t)dw;
+        for (int x = 0; x < dw; x += 2) {
+            int v = row[x];
+            if (v > 8 && v < 245) {
+                hist[v]++;
+                total++;
+            }
+        }
+    }
+
+    const uint8_t *s_lut = ws->s_lut;
+    const uint8_t *color_lut = ws->color_lut;
+
+    if (total < 40) {
+        for (int i = 0; i < 256; ++i) {
+            ws->final_lut[i] = color_lut[s_lut[i]];
+        }
+        return;
+    }
+
+    int t5 = (int)((double)total * 0.05); if (t5 < 1) t5 = 1;
+    int t50 = (int)((double)total * 0.50); if (t50 < 1) t50 = 1;
+    int t95 = (int)((double)total * 0.95); if (t95 < 1) t95 = 1;
+    double raw_p5 = 0.20, raw_p50 = 0.50, raw_p95 = 0.80;
+    int acc = 0, got5 = 0, got50 = 0;
+    for (int v = 9; v <= 244; ++v) {
+        acc += hist[v];
+        if (!got5 && acc >= t5) { raw_p5 = (double)v / 255.0; got5 = 1; }
+        if (!got50 && acc >= t50) { raw_p50 = (double)v / 255.0; got50 = 1; }
+        if (acc >= t95) { raw_p95 = (double)v / 255.0; break; }
+    }
+
+    /* Fast EMA (alpha=0.65): snaps in 1-2 frames (33-66ms) when plate enters frame before Apple AE settles */
+    if (ws->ema_p5 < 0.0) {
+        ws->ema_p5 = raw_p5;
+        ws->ema_p50 = raw_p50;
+        ws->ema_p95 = raw_p95;
+    } else {
+        ws->ema_p5  += (raw_p5  - ws->ema_p5)  * 0.65;
+        ws->ema_p50 += (raw_p50 - ws->ema_p50) * 0.65;
+        ws->ema_p95 += (raw_p95 - ws->ema_p95) * 0.65;
+    }
+
+    double p5 = ws->ema_p5;
+    if (p5 < 0.04) p5 = 0.04; else if (p5 > 0.45) p5 = 0.45;
+    double p95 = ws->ema_p95;
+    if (p95 < p5 + 0.14) p95 = p5 + 0.14; else if (p95 > 0.96) p95 = 0.96;
+    double p50 = ws->ema_p50;
+    if (p50 < p5 + 0.05) p50 = p5 + 0.05; else if (p50 > p95 - 0.05) p50 = p95 - 0.05;
+
+    double s = (double)lv_clamp_i(sharpness, 1, 100) / 100.0;
+    double blend = 0.72 * s;
+    double target1 = p5 * 0.25; if (target1 < 0.03) target1 = 0.03;
+    double target2 = 0.50;
+    double target3 = 1.0 - (1.0 - p95) * 0.25; if (target3 > 0.97) target3 = 0.97;
+
+    double y1 = p5  + (target1 - p5)  * blend;
+    double y2 = p50 + (target2 - p50) * blend;
+    double y3 = p95 + (target3 - p95) * blend;
+    if (y2 < y1 + 0.05) y2 = y1 + 0.05;
+    if (y3 < y2 + 0.05) y3 = y2 + 0.05;
+    if (y3 > 0.99) y3 = 0.99;
+
+    for (int i = 0; i < 256; ++i) {
+        double x = (double)i / 255.0;
+        double mapped;
+        if (x <= p5) {
+            mapped = (x / p5) * y1;
+        } else if (x <= p50) {
+            mapped = y1 + (y2 - y1) * ((x - p5) / (p50 - p5));
+        } else if (x <= p95) {
+            mapped = y2 + (y3 - y2) * ((x - p50) / (p95 - p50));
+        } else {
+            mapped = y3 + (1.0 - y3) * ((x - p95) / (1.0 - p95));
+        }
+        int auto_v = lv_clamp_i((int)(mapped * 255.0 + 0.5), 0, 255);
+        ws->final_lut[i] = color_lut[s_lut[auto_v]];
     }
 }
 
@@ -499,6 +594,9 @@ void lv_ir_process_nv12(
         }
     }
 
+    /* 2b) Fast frame-1 Auto-Levels (P5/P50/P95) fused with S-curve + color LUT (<0.03ms) */
+    lv_ir_build_fused_lut(ws, small_buf, dw, dh, sharpness);
+
     /* 3) Two-scale local background estimation */
     int r_med = (short_side >= 900) ? 3 : 1;
     int r_big = (short_side >= 900) ? 6 : 4;
@@ -506,10 +604,10 @@ void lv_ir_process_nv12(
     lv_separable_box_blur(small_buf, big_buf, tmp_buf, dw, dh, r_big);
     lv_separable_box_blur(big_buf, small_buf, tmp_buf, dw, dh, r_big);
 
-    /* 4) Fused 1px denoise + bilinear 2-scale SoftSign clarity + S-curve + color LUT */
+    /* 4) Fused 1px denoise + bilinear 2-scale SoftSign clarity + single fused Auto-Levels/S-curve/color LUT */
     const int32_t *big_lut = ws->big_lut;
     const int32_t *med_lut = ws->med_lut;
-    const uint8_t *s_lut   = ws->s_lut;
+    const uint8_t *final_lut = ws->final_lut;
     int max_dw = dw - 1;
     int max_dh = dh - 1;
     int last_row = height - 1;
@@ -561,7 +659,7 @@ void lv_ir_process_nv12(
             int d_big = lv_clamp_i(y_clean - b_big, -255, 255);
             int d_med = lv_clamp_i(y_clean - b_med, -255, 255);
             int boosted = lv_clamp_i(y_clean + big_lut[d_big + 255] + med_lut[d_med + 255], 0, 255);
-            drow[c] = color_lut[s_lut[boosted]];
+            drow[c] = final_lut[boosted];
         }
     }
 }
