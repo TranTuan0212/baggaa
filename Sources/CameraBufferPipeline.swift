@@ -710,7 +710,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                         if let tone = CIFilter(name: "CIToneCurve") {
                             let blend = CGFloat(s)
                             let target1: CGFloat = max(0.03, p5Norm * 0.25)
-                            let target2: CGFloat = 0.53
+                            let target2: CGFloat = 0.50
                             let target3: CGFloat = min(0.97, 1.0 - (1.0 - p95Norm) * 0.25)
                             tone.setValue(working, forKey: kCIInputImageKey)
                             tone.setValue(CIVector(x: 0.0, y: 0.0), forKey: "inputPoint0")
@@ -745,9 +745,9 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                         let irT = CGFloat(min(100, max(0, curIr))) / 100.0
                         irCurve.setValue(working, forKey: kCIInputImageKey)
                         irCurve.setValue(CIVector(x: 0.0, y: 0.0), forKey: "inputPoint0")
-                        irCurve.setValue(CIVector(x: 0.25, y: 0.25 - 0.02 * irT), forKey: "inputPoint1")
-                        irCurve.setValue(CIVector(x: 0.50, y: 0.50 - 0.02 * irT), forKey: "inputPoint2")
-                        irCurve.setValue(CIVector(x: 0.75, y: 0.75 + 0.14 * irT), forKey: "inputPoint3")
+                        irCurve.setValue(CIVector(x: 0.25, y: 0.25 - 0.03 * irT), forKey: "inputPoint1")
+                        irCurve.setValue(CIVector(x: 0.50, y: 0.50 - 0.07 * irT), forKey: "inputPoint2")
+                        irCurve.setValue(CIVector(x: 0.75, y: 0.75 + 0.13 * irT), forKey: "inputPoint3")
                         irCurve.setValue(CIVector(x: 1.0, y: 1.0), forKey: "inputPoint4")
                         if let outImg = irCurve.outputImage {
                             working = outImg
@@ -756,18 +756,20 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
 
                     if curSharpness > 0 {
                         let s = Float(curSharpness) / 100.0
-                        // 2) Om gon vien cham tron bang CIUnsharpMask nhe (radius 4.5) + CISharpenLuminance sach nhieu.
+                        // 2) Tach tuong phan cuc bo cho hinh tron vien mo (trang -> trang ro, den -> den ro) bang GPU Metal:
+                        //    - CIUnsharpMask ban kinh 14px khop kich thuoc cham tron tren 1440x1080 (day trang len trang, den xuong den ma khong loang nen).
+                        //    - CISharpenLuminance om sac vien mo quanh cham tron.
                         if let unsharp = CIFilter(name: "CIUnsharpMask") {
-                            unsharp.setValue(working, forKey: kCIInputImageKey)
-                            unsharp.setValue(4.5 as Float, forKey: kCIInputRadiusKey)
-                            unsharp.setValue(s * 0.45, forKey: kCIInputIntensityKey)
+                            unsharp.setValue(working.clampedToExtent(), forKey: kCIInputImageKey)
+                            unsharp.setValue(14.0 as Float, forKey: kCIInputRadiusKey)
+                            unsharp.setValue(s * 0.95, forKey: kCIInputIntensityKey)
                             if let outImg = unsharp.outputImage {
-                                working = outImg
+                                working = outImg.cropped(to: extent)
                             }
                         }
                         if let sharpFilter = CIFilter(name: "CISharpenLuminance") {
-                            let sharpVal = s * 1.6
-                            let radiusVal = Float(1.0 + Double(s) * 0.4)
+                            let sharpVal = s * 1.5
+                            let radiusVal = Float(1.8 + Double(s) * 0.6)
                             sharpFilter.setValue(working, forKey: kCIInputImageKey)
                             sharpFilter.setValue(sharpVal, forKey: kCIInputSharpnessKey)
                             sharpFilter.setValue(radiusVal, forKey: kCIInputRadiusKey)
