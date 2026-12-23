@@ -43,7 +43,12 @@ final class SessionStore: ObservableObject {
     @Published var filterLevel: Double = 0
     @Published var sharpnessLevel: Double = 0
     @Published var focusMode: String = "near"
-    @Published var focusPosition: Double = 45
+    @Published var focusPosition: Double = {
+        if let saved = UserDefaults.standard.object(forKey: "lv_ios_manual_lens_pos") as? NSNumber {
+            return Double(max(0, min(100, Int(round(saved.floatValue * 100.0)))))
+        }
+        return 72
+    }()
     @Published var targetFps: Int = 30
 
     private var token = ""
@@ -492,13 +497,13 @@ final class SessionStore: ObservableObject {
 
     private func makeVideoPublishOptions(for fps: Int) -> VideoPublishOptions {
         let outFps = (fps <= 40) ? 30 : 60
-        // 2.2 Mbps @ 30fps / 2.6 Mbps @ 60fps: giu nguyen dai xam mo ben trong khong bi nen H.264 lam bet, van mat may voi dtx: true.
+        // 2.2 Mbps @ 30fps / 2.6 Mbps @ 60fps + .maintainResolution: khoa cung net 720x1280 (khong tut ve 540x960 gay mo long dia).
         let maxBitrate = (outFps <= 30) ? 2_200_000 : 2_600_000
         return VideoPublishOptions(
             encoding: VideoEncoding(maxBitrate: maxBitrate, maxFps: outFps),
             simulcast: false,
             preferredCodec: .h264,
-            degradationPreference: .balanced
+            degradationPreference: .maintainResolution
         )
     }
 

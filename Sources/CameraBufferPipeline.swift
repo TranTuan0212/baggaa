@@ -98,7 +98,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     private var nv12PoolHeight: Int = 0
     private var nv12PoolFmt: OSType = 0
     private var focusModeSetting: String = "near" // near (0ms hyperfocal mac dinh) | auto | far | manual | lock
-    private var manualLensPosition: Float = 0.45  // 0.0 (gan nhat) .. 1.0 (xa nhat); 0.45 = vung net sau ~22-80cm (0ms)
+    private var manualLensPosition: Float = 0.72  // 0.0 (gan nhat) .. 1.0 (xa nhat); 0.72 = vung net sau ~40cm-2m (0ms)
     private var focusPoint: CGPoint = CGPoint(x: 0.5, y: 0.5)
     private var lockedBaseIso: Float = 0
     private var lockedBaseBrightness: Int = 0
@@ -127,6 +127,9 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         self.preferredFps = norm
         self.currentSensorFps = norm
         self.activeFps = norm
+        if let savedLens = UserDefaults.standard.object(forKey: "lv_ios_manual_lens_pos") as? NSNumber {
+            self.manualLensPosition = max(0.0, min(1.0, savedLens.floatValue))
+        }
         // Khong cho AVCaptureSession chiem/ghi de AVAudioSession cua LiveKit mic khi doi FPS hay doi camera (tranh cam tieng!).
         captureSession.automaticallyConfiguresApplicationAudioSession = false
         // Dat dung fps dau ra (30 hoac 60) khop 1:1 voi VideoToolbox ExpectedFrameRate de KHONG bi bop bitrate xuong 41k/5fps.
@@ -355,7 +358,11 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         paramLock.lock()
         focusModeSetting = normalizedMode
         if let pct = positionPercent {
-            manualLensPosition = Float(max(0, min(100, pct))) / 100.0
+            let clampedPos = Float(max(0, min(100, pct))) / 100.0
+            manualLensPosition = clampedPos
+            if normalizedMode == "manual" {
+                UserDefaults.standard.set(clampedPos, forKey: "lv_ios_manual_lens_pos")
+            }
         }
         if let fx = x, let fy = y {
             focusPoint = CGPoint(x: max(0.05, min(0.95, fx)), y: max(0.05, min(0.95, fy)))
@@ -401,10 +408,11 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                 return
             }
             if mode == "near" {
-                // Vung net sau co dinh 0ms (Hyperfocal can ~22-80cm): KHONG troi ra tuong, KHONG do CDAF gay khung tay tren cam mod IR 14 Pro Max!
+                // Vung net sau co dinh 0ms (Hyperfocal 0.72 = ~40cm -> >2m tren cam truoc 23mm 14 Pro Max; neu da chinh Tay truoc do thi uu tien dung muc luu san).
                 device.isSubjectAreaChangeMonitoringEnabled = false
                 if device.isLockingFocusWithCustomLensPositionSupported {
-                    device.setFocusModeLocked(lensPosition: 0.45, completionHandler: nil)
+                    let nearLens = max(0.0, min(1.0, lensPos))
+                    device.setFocusModeLocked(lensPosition: nearLens, completionHandler: nil)
                 } else if device.isAutoFocusRangeRestrictionSupported {
                     device.autoFocusRangeRestriction = .near
                     if device.isFocusModeSupported(.continuousAutoFocus) {
@@ -457,13 +465,13 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         } catch {}
     }
 
-    /// Do nhanh muc sang p95 (phan vi 95% cua 192 diem vung giua, 0.02ms CPU) de phat hien vat trang IR luot vao khung.
+    /// Do nhanh muc sang p98 TOAN KHUNG (10%..90%, 192 diem, 0.02ms CPU): bat trung vat trang IR o bat ky goc nao (trai/phai/tren/duoi/giua).
     private static func measureCenterP95(srcY: UnsafePointer<UInt8>, stride: Int, width: Int, height: Int) -> Int {
         guard width >= 32, height >= 32 else { return 128 }
-        let x0 = width >> 2
-        let y0 = height >> 2
-        let spanX = max(16, width >> 1)
-        let spanY = max(12, height >> 1)
+        let x0 = width / 10
+        let y0 = height / 10
+        let spanX = max(16, (width * 8) / 10)
+        let spanY = max(12, (height * 8) / 10)
         var hist = [Int](repeating: 0, count: 256)
         var count = 0
         for gy in 0..<12 {
@@ -475,7 +483,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                 count += 1
             }
         }
-        let targetRank = max(1, (count * 95) / 100)
+        let targetRank = max(1, (count * 98) / 100)
         var acc = 0
         for v in 0..<256 {
             acc += hist[v]
@@ -527,8 +535,8 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
             let baseCapIso: Float = 480.0 + Float(brightBoost) * 9.2
             let darkIsoCap = max(minIso, min(maxIso, max(minIso * 6.0, baseCapIso)))
 
-            // Muc sang muc tieu cho vung trang IR (184 +- 36 theo thanh Do sang -> luon ro bong xuyen dia, khong chay trang 235).
-            let targetP95 = max(115.0, min(218.0, 184.0 + Double(brightnessLevel) * 0.36))
+            // Muc sang muc tieu cho vung trang IR toan khung (170 +- 36 theo thanh Do sang -> dat long dia vao dung vung S-curve sac net nhat).
+            let targetP95 = max(105.0, min(215.0, 170.0 + Double(brightnessLevel) * 0.36))
 
             var curIso = self.fastAeIso > 0 ? self.fastAeIso : max(minIso, min(darkIsoCap, dev.iso))
             var curDurSec = self.fastAeDurSec > 0 ? self.fastAeDurSec : max(minDurSec, min(maxAllowedDurSec, CMTimeGetSeconds(dev.exposureDuration)))
