@@ -40,11 +40,11 @@ final class SessionStore: ObservableObject {
         return telemetryByPublisher[activePublisher]
     }
     @Published var brightnessLevel: Double = 0
-    @Published var filterLevel: Double = 45
+    @Published var filterLevel: Double = 0
     @Published var sharpnessLevel: Double = 0
     @Published var focusMode: String = "auto"
     @Published var focusPosition: Double = 50
-    @Published var targetFps: Int = 60
+    @Published var targetFps: Int = 30
 
     private var token = ""
     private var publisherSessionId = ""
@@ -549,6 +549,7 @@ final class SessionStore: ObservableObject {
 
             let pipeline = CameraBufferPipeline(initialFps: targetFps)
             pipeline.setBrightness(Int(brightnessLevel))
+            pipeline.setIrLevel(Int(filterLevel))
             pipeline.setSharpness(Int(sharpnessLevel))
             pipeline.setFocus(mode: focusMode, positionPercent: Int(focusPosition))
             cameraPipeline = pipeline
@@ -647,6 +648,7 @@ final class SessionStore: ObservableObject {
 
             let newPipeline = CameraBufferPipeline(initialFps: normalized)
             newPipeline.setBrightness(Int(self.brightnessLevel))
+            newPipeline.setIrLevel(Int(self.filterLevel))
             newPipeline.setSharpness(Int(self.sharpnessLevel))
             newPipeline.setFocus(mode: self.focusMode, positionPercent: Int(self.focusPosition))
             self.cameraPipeline = newPipeline
@@ -1085,7 +1087,8 @@ final class SessionStore: ObservableObject {
             cameraPipeline?.setBrightness(level)
             statusText = "Độ sáng khung hình: \(level)"
         case "SET_IR_LEVEL":
-            let level = (obj["level"] as? NSNumber)?.intValue ?? 0
+            let level = max(0, min(100, (obj["level"] as? NSNumber)?.intValue ?? 0))
+            filterLevel = Double(level)
             cameraPipeline?.setIrLevel(level)
             statusText = "Bộ lọc hình ảnh: \(level)%"
         case "SET_SHARPNESS":

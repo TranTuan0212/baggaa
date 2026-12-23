@@ -86,10 +86,17 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     private var currentVideoOrientation: AVCaptureVideoOrientation = .portrait
 
     private var desiredPosition: AVCaptureDevice.Position = .back
-    private var preferredFps: Int = 60    // 30 | 60 | 120 (mac dinh 60fps Zero-Copy mat may)
-    private var currentSensorFps: Int = 60
+    private var preferredFps: Int = 30    // 30 | 60 | 120 (mac dinh 30fps mat may + man trap nhanh 1/200s chong nhoe)
+    private var currentSensorFps: Int = 30
     private var sensorFrameCounter: UInt64 = 0
     private var brightness: Int = 0       // -100..+100 (map thang vao EV phan cung cam bien iPhone, 0% CPU)
+    private var irLevel: Int = 0          // 0..100 (thuat toan goc v2.3.27: balanced IR S-curve + don sac NV12)
+    private var sharpness: Int = 0        // 0..100 (thuat toan goc v2.3.27: 2-scale Local IR Clarity SoftSign)
+    private var irWorkspace: OpaquePointer? = lv_ir_ws_create()
+    private var nv12Pool: CVPixelBufferPool?
+    private var nv12PoolWidth: Int = 0
+    private var nv12PoolHeight: Int = 0
+    private var nv12PoolFmt: OSType = 0
     private var focusModeSetting: String = "auto" // auto | near | far | manual | lock
     private var manualLensPosition: Float = 0.5   // 0.0 (gan nhat) .. 1.0 (xa nhat)
     private var focusPoint: CGPoint = CGPoint(x: 0.5, y: 0.5)
@@ -109,10 +116,10 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     private var subjectAreaObserver: NSObjectProtocol?
 
     private(set) var usingExternalCamera = false
-    private(set) var activeFps: Int = 60
-    private(set) var activeDimensionsText: String = "4:3"
+    private(set) var activeFps: Int = 30
+    private(set) var activeDimensionsText: String = "16:9"
 
-    init(initialFps: Int = 60) {
+    init(initialFps: Int = 30) {
         let norm = Self.normalizeFps(initialFps)
         let outFps = (norm <= 30) ? 30 : 60
         self.preferredFps = norm
@@ -150,6 +157,10 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         }
         if let obs = subjectAreaObserver {
             NotificationCenter.default.removeObserver(obs)
+        }
+        if let ws = irWorkspace {
+            lv_ir_ws_destroy(ws)
+            irWorkspace = nil
         }
         if motionManager.isAccelerometerActive {
             motionManager.stopAccelerometerUpdates()
@@ -324,13 +335,17 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     }
 
     func setIrLevel(_ level: Int) {
-        // Bo loc Khu suong / Tuong phan da chuyen sang GPU tren trinh duyet Web de iPhone chay 100% Zero-Copy sieu mat.
-        _ = level
+        let clamped = max(0, min(100, level))
+        paramLock.lock()
+        irLevel = clamped
+        paramLock.unlock()
     }
 
     func setSharpness(_ level: Int) {
-        // Bo loc Lam net Unsharp Mask da chuyen sang GPU tren trinh duyet Web de iPhone chay 100% Zero-Copy (0% CPU).
-        _ = level
+        let clamped = max(0, min(100, level))
+        paramLock.lock()
+        sharpness = clamped
+        paramLock.unlock()
     }
 
     func setFocus(mode: String, positionPercent: Int? = nil, x: Double? = nil, y: Double? = nil) {
@@ -696,6 +711,18 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                     paramLock.lock()
                     currentSensorFps = applied
                     paramLock.unlock()
+                    // Khoa tran man trap tu dong <= 1/200s (5ms) ngay trong che do Auto -> dua nhanh qua la thay ro ngay ma KHONG can bam khoa!
+                    let fastTarget = CMTime(value: 1, timescale: 200)
+                    let minExp = bestFmt.minExposureDuration
+                    let maxExp = bestFmt.maxExposureDuration
+                    var capExp = fastTarget
+                    if CMTimeCompare(capExp, minExp) < 0 { capExp = minExp }
+                    if CMTimeCompare(capExp, maxExp) > 0 { capExp = maxExp }
+                    if CMTimeCompare(capExp, duration) > 0 { capExp = duration }
+                    device.activeMaxExposureDuration = capExp
+                }
+                if device.isExposurePointOfInterestSupported {
+                    device.exposurePointOfInterest = CGPoint(x: 0.5, y: 0.5)
                 }
                 let d = CMVideoFormatDescriptionGetDimensions(bestFmt.formatDescription)
                 activeDimensionsText = "\(d.height)×\(d.width)"
@@ -984,6 +1011,32 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         return buf
     }
 
+    private func dequeueReusableNv12Buffer(width: Int, height: Int, pixelFormat: OSType) -> CVPixelBuffer? {
+        if nv12Pool == nil || nv12PoolWidth != width || nv12PoolHeight != height || nv12PoolFmt != pixelFormat {
+            nv12Pool = nil
+            var pool: CVPixelBufferPool?
+            let poolAttrs: [String: Any] = [
+                kCVPixelBufferPoolMinimumBufferCountKey as String: 3
+            ]
+            let bufAttrs: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: Int(pixelFormat),
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+            ]
+            if CVPixelBufferPoolCreate(kCFAllocatorDefault, poolAttrs as CFDictionary, bufAttrs as CFDictionary, &pool) == kCVReturnSuccess {
+                nv12Pool = pool
+                nv12PoolWidth = width
+                nv12PoolHeight = height
+                nv12PoolFmt = pixelFormat
+            }
+        }
+        guard let pool = nv12Pool else { return nil }
+        var out: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &out) == kCVReturnSuccess else { return nil }
+        return out
+    }
+
     // MARK: - AVCaptureVideoDataOutputSampleBufferDelegate (outputQueue)
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
@@ -994,6 +1047,8 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         let paused = isStandbyPaused || !isRunning
         let minInterval = minFrameIntervalSec
         let sensorFps = currentSensorFps
+        let curIr = irLevel
+        let curSharp = sharpness
         // O che do 120fps: dung bo dem chan/le (lay 1 bo 1) ra dung 60.00fps deu nhip ma van giu man trap 1/120s.
         sensorFrameCounter &+= 1
         let dropFor120To60 = (sensorFps > 65) && ((sensorFrameCounter & 1) == 1)
@@ -1008,8 +1063,50 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
 
         if shouldDrop { return }
 
-        // 100% Zero-Copy Hardware Fast Path: day thang NV12 420v tu cam bien -> VideoToolbox H.264 (0% CPU loc anh -> sieu mat may!).
-        bufferCapturer.capture(srcBuffer, timeStampNs: VideoCapturer.createTimeStampNs(), rotation: ._0)
+        let ts = VideoCapturer.createTimeStampNs()
+        // Zero-Copy fast path (0% CPU) khi Bo loc = 0 va Do net = 0; khi > 0 chay nguyen ban thuat toan v2.3.27 (2-scale Local IR Clarity SoftSign) tren NV12 goc (-O3)!
+        if curIr == 0 && curSharp == 0 {
+            bufferCapturer.capture(srcBuffer, timeStampNs: ts, rotation: ._0)
+        } else if CVPixelBufferIsPlanar(srcBuffer),
+                  CVPixelBufferGetPlaneCount(srcBuffer) >= 2,
+                  let ws = irWorkspace {
+            let w = CVPixelBufferGetWidth(srcBuffer)
+            let h = CVPixelBufferGetHeight(srcBuffer)
+            let fmt = CVPixelBufferGetPixelFormatType(srcBuffer)
+            if let dst = dequeueReusableNv12Buffer(width: w, height: h, pixelFormat: fmt) {
+                CVPixelBufferLockBaseAddress(srcBuffer, .readOnly)
+                CVPixelBufferLockBaseAddress(dst, [])
+                if let srcY = CVPixelBufferGetBaseAddressOfPlane(srcBuffer, 0),
+                   let srcUV = CVPixelBufferGetBaseAddressOfPlane(srcBuffer, 1),
+                   let dstY = CVPixelBufferGetBaseAddressOfPlane(dst, 0),
+                   let dstUV = CVPixelBufferGetBaseAddressOfPlane(dst, 1) {
+                    lv_ir_process_nv12(
+                        ws,
+                        srcY.assumingMemoryBound(to: UInt8.self),
+                        Int32(CVPixelBufferGetBytesPerRowOfPlane(srcBuffer, 0)),
+                        srcUV.assumingMemoryBound(to: UInt8.self),
+                        Int32(CVPixelBufferGetBytesPerRowOfPlane(srcBuffer, 1)),
+                        dstY.assumingMemoryBound(to: UInt8.self),
+                        Int32(CVPixelBufferGetBytesPerRowOfPlane(dst, 0)),
+                        dstUV.assumingMemoryBound(to: UInt8.self),
+                        Int32(CVPixelBufferGetBytesPerRowOfPlane(dst, 1)),
+                        Int32(w), Int32(h),
+                        0, Int32(curIr), Int32(curSharp)
+                    )
+                    CVPixelBufferUnlockBaseAddress(dst, [])
+                    CVPixelBufferUnlockBaseAddress(srcBuffer, .readOnly)
+                    bufferCapturer.capture(dst, timeStampNs: ts, rotation: ._0)
+                } else {
+                    CVPixelBufferUnlockBaseAddress(dst, [])
+                    CVPixelBufferUnlockBaseAddress(srcBuffer, .readOnly)
+                    bufferCapturer.capture(srcBuffer, timeStampNs: ts, rotation: ._0)
+                }
+            } else {
+                bufferCapturer.capture(srcBuffer, timeStampNs: ts, rotation: ._0)
+            }
+        } else {
+            bufferCapturer.capture(srcBuffer, timeStampNs: ts, rotation: ._0)
+        }
         pendingCont?.resume()
     }
 }

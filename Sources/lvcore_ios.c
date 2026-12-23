@@ -232,13 +232,10 @@ struct LvIrWorkspace {
     int32_t *tmp_buf;
     int cap_dsize;
 
-    uint8_t *scaled_y;
-    int cap_scaled;
-
     int cached_sharp;
     int32_t big_lut[511];
     int32_t med_lut[511];
-    int32_t fine_lut[511];
+    uint8_t s_lut[256];
 
     int cached_bright;
     int cached_ir;
@@ -263,7 +260,6 @@ void lv_ir_ws_destroy(LvIrWorkspace *ws) {
     free(ws->med_buf);
     free(ws->big_buf);
     free(ws->tmp_buf);
-    free(ws->scaled_y);
     free(ws);
 }
 
@@ -304,16 +300,33 @@ static void lv_ir_ensure_color_lut(LvIrWorkspace *ws, int brightness, int ir_lev
     ws->cached_bright = b;
     ws->cached_ir = ir;
 
-    /* HDR Shadow-Lift khi ir > 0: nang sang ro vung toi xung quanh (15..90) ma KHONG lam chay trang day dia (175..235). */
-    double t = (double)ir / 100.0;
+    double c = (ir > 0) ? (0.5 + (double)ir / 50.0) : 1.0;
+    double t = (c > 1.0) ? ((c - 1.0) / 1.5) : 0.0;
+    if (t > 1.0) t = 1.0;
+    double y1 = 0.18 - 0.065 * t;
+    double y2 = 0.50;
+    double y3 = 0.82 + 0.085 * t;
+
     for (int i = 0; i < 256; ++i) {
         int val;
-        if (ir > 0) {
+        if (c > 1.0) {
             double x = (double)i / 255.0;
-            double lifted = (x <= 0.0) ? 0.0 : ((x >= 1.0) ? 1.0 : (x + 0.55 * t * pow(x, 0.55) * pow(1.0 - x, 2.2)));
-            val = (int)(lifted * 255.0 + (double)b + 0.5);
+            double curved;
+            if (x <= 0.18) {
+                curved = (x / 0.18) * y1;
+            } else if (x <= 0.50) {
+                double u = (x - 0.18) / 0.32;
+                curved = y1 + (y2 - y1) * u;
+            } else if (x <= 0.82) {
+                double u = (x - 0.50) / 0.32;
+                curved = y2 + (y3 - y2) * u;
+            } else {
+                double u = (x - 0.82) / 0.18;
+                curved = y3 + (1.0 - y3) * u;
+            }
+            val = (int)(curved * 255.0 + (double)b);
         } else {
-            val = i + b;
+            val = (int)(((double)i - 128.0) * c + 128.0 + (double)b);
         }
         ws->color_lut[i] = (uint8_t)lv_clamp_i(val, 0, 255);
     }
@@ -324,21 +337,17 @@ static void lv_ir_ensure_clarity_lut(LvIrWorkspace *ws, int sharpness) {
     if (ws->cached_sharp == sh) return;
     ws->cached_sharp = sh;
 
-    /* Natural 3-Scale Crisp Clarity: doi xung diu tay, net sac cac vung duoi dia ma KHONG to den trang gat hay tao halo. */
     double s = (double)sh / 100.0;
-    double dz_big = 1.5, cap_big = 22.0, g_big = 2.0 * s;
-    double dz_med = 1.0, cap_med = 14.0, g_med = 2.2 * s;
-    double dz_fine = 1.5, cap_fine = 10.0, g_fine = 0.8 * s;
+    double dz_big = 1.5, cap_big = 32.0, g_big_dark = 5.2 * s, g_big_light = 4.2 * s;
+    double dz_med = 1.2, cap_med = 20.0, g_med_dark = 4.0 * s, g_med_light = 2.6 * s;
 
     for (int d = -255; d <= 255; ++d) {
         double ad = (d < 0) ? -(double)d : (double)d;
-        double sign = (d < 0) ? -1.0 : 1.0;
-
         int32_t v_big = 0;
         double a_big = ad - dz_big;
         if (a_big > 0.0) {
             double soft = cap_big * tanh(a_big / cap_big);
-            v_big = (int32_t)(sign * soft * g_big);
+            v_big = (d < 0) ? -(int32_t)(soft * g_big_dark) : (int32_t)(soft * g_big_light);
         }
         ws->big_lut[d + 255] = v_big;
 
@@ -346,17 +355,17 @@ static void lv_ir_ensure_clarity_lut(LvIrWorkspace *ws, int sharpness) {
         double a_med = ad - dz_med;
         if (a_med > 0.0) {
             double soft = cap_med * tanh(a_med / cap_med);
-            v_med = (int32_t)(sign * soft * g_med);
+            v_med = (d < 0) ? -(int32_t)(soft * g_med_dark) : (int32_t)(soft * g_med_light);
         }
         ws->med_lut[d + 255] = v_med;
+    }
 
-        int32_t v_fine = 0;
-        double a_fine = ad - dz_fine;
-        if (a_fine > 0.0) {
-            double soft = cap_fine * tanh(a_fine / cap_fine);
-            v_fine = (int32_t)(sign * soft * g_fine);
-        }
-        ws->fine_lut[d + 255] = v_fine;
+    double s_blend = 0.45 * s;
+    for (int i = 0; i < 256; ++i) {
+        double x = (double)i / 255.0;
+        double sc = x * x * (3.0 - 2.0 * x);
+        int v = (int)((x + (sc - x) * s_blend) * 255.0 + 0.5);
+        ws->s_lut[i] = (uint8_t)lv_clamp_i(v, 0, 255);
     }
 }
 
@@ -497,10 +506,10 @@ void lv_ir_process_nv12(
     lv_separable_box_blur(small_buf, big_buf, tmp_buf, dw, dh, r_big);
     lv_separable_box_blur(big_buf, small_buf, tmp_buf, dw, dh, r_big);
 
-    /* 4) Fused HDR Shadow-Lift + Natural 3-Scale Crisp Clarity (khong S-curve gat) */
-    const int32_t *big_lut  = ws->big_lut;
-    const int32_t *med_lut  = ws->med_lut;
-    const int32_t *fine_lut = ws->fine_lut;
+    /* 4) Fused 1px denoise + bilinear 2-scale SoftSign clarity + S-curve + color LUT */
+    const int32_t *big_lut = ws->big_lut;
+    const int32_t *med_lut = ws->med_lut;
+    const uint8_t *s_lut   = ws->s_lut;
     int max_dw = dw - 1;
     int max_dh = dh - 1;
     int last_row = height - 1;
@@ -544,134 +553,10 @@ void lv_ir_process_nv12(
             int b_big = (b_row0[x0] * w00 + b_row0[x1] * w10 + b_row1[x0] * w01 + b_row1[x1] * w11 + interp_half) >> interp_shift;
             int b_med = (m_row0[x0] * w00 + m_row0[x1] * w10 + m_row1[x0] * w01 + m_row1[x1] * w11 + interp_half) >> interp_shift;
 
-            int y_base = color_lut[y_clean];
-            int d_big  = lv_clamp_i(y_clean - b_big, -255, 255);
-            int d_med  = lv_clamp_i(y_clean - b_med, -255, 255);
-            int d_fine = lv_clamp_i(center - y_clean, -255, 255);
-            drow[c] = (uint8_t)lv_clamp_i(y_base + big_lut[d_big + 255] + med_lut[d_med + 255] + fine_lut[d_fine + 255], 0, 255);
+            int d_big = lv_clamp_i(y_clean - b_big, -255, 255);
+            int d_med = lv_clamp_i(y_clean - b_med, -255, 255);
+            int boosted = lv_clamp_i(y_clean + big_lut[d_big + 255] + med_lut[d_med + 255], 0, 255);
+            drow[c] = color_lut[s_lut[boosted]];
         }
-    }
-}
-
-__attribute__((visibility("hidden")))
-void lv_ir_process_nv12_scaled(
-    LvIrWorkspace *ws,
-    const uint8_t *src_y, int src_y_stride,
-    const uint8_t *src_uv, int src_uv_stride,
-    int src_w, int src_h,
-    uint8_t *dst_y, int dst_y_stride,
-    uint8_t *dst_uv, int dst_uv_stride,
-    int dst_w, int dst_h,
-    int brightness, int ir_level, int sharpness
-) {
-    if (!ws || !src_y || !dst_y || src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) return;
-
-    if (src_w == dst_w && src_h == dst_h) {
-        lv_ir_process_nv12(
-            ws, src_y, src_y_stride, src_uv, src_uv_stride,
-            dst_y, dst_y_stride, dst_uv, dst_uv_stride,
-            dst_w, dst_h, brightness, ir_level, sharpness
-        );
-        return;
-    }
-
-    /* 1) Handle UV plane at destination resolution */
-    if (dst_uv) {
-        int dst_uv_h = dst_h >> 1;
-        int dst_uv_w = dst_w >> 1;
-        size_t dst_uv_bytes = (size_t)dst_w;
-        if (ir_level > 0) {
-            for (int r = 0; r < dst_uv_h; ++r) {
-                memset(dst_uv + (size_t)r * (size_t)dst_uv_stride, 128, dst_uv_bytes);
-            }
-        } else if (src_uv) {
-            int src_uv_h = src_h >> 1;
-            int src_uv_w = src_w >> 1;
-            for (int r = 0; r < dst_uv_h; ++r) {
-                int sr = (int)(((int64_t)r * src_uv_h) / dst_uv_h);
-                if (sr >= src_uv_h) sr = src_uv_h - 1;
-                const uint8_t *srow = src_uv + (size_t)sr * (size_t)src_uv_stride;
-                uint8_t *drow = dst_uv + (size_t)r * (size_t)dst_uv_stride;
-                for (int c = 0; c < dst_uv_w; ++c) {
-                    int sc = (int)(((int64_t)c * src_uv_w) / dst_uv_w);
-                    if (sc >= src_uv_w) sc = src_uv_w - 1;
-                    drow[c * 2]     = srow[sc * 2];
-                    drow[c * 2 + 1] = srow[sc * 2 + 1];
-                }
-            }
-        }
-    }
-
-    lv_ir_ensure_color_lut(ws, brightness, ir_level);
-    const uint8_t *color_lut = ws->color_lut;
-
-    int need_clarity = (sharpness > 0 && dst_w >= 32 && dst_h >= 32);
-    uint8_t *scale_out = dst_y;
-    int scale_stride = dst_y_stride;
-    if (need_clarity) {
-        int needed = dst_w * dst_h;
-        if (ws->cap_scaled < needed || !ws->scaled_y) {
-            free(ws->scaled_y);
-            ws->scaled_y = (uint8_t *)malloc((size_t)needed);
-            ws->cap_scaled = ws->scaled_y ? needed : 0;
-        }
-        if (ws->scaled_y) {
-            scale_out = ws->scaled_y;
-            scale_stride = dst_w;
-        } else {
-            need_clarity = 0;
-        }
-    }
-
-    /* 2) Downscale Y plane: exact 2x2 box average (1920x1080 -> 960x540) or fixed-point bilinear (1440x1080 -> 960x720) */
-    if (src_w == dst_w * 2 && src_h == dst_h * 2) {
-        for (int r = 0; r < dst_h; ++r) {
-            const uint8_t *s0 = src_y + (size_t)(r * 2) * (size_t)src_y_stride;
-            const uint8_t *s1 = s0 + src_y_stride;
-            uint8_t *dr = scale_out + (size_t)r * (size_t)scale_stride;
-            for (int c = 0; c < dst_w; ++c) {
-                int sc = c * 2;
-                int avg = (s0[sc] + s0[sc + 1] + s1[sc] + s1[sc + 1] + 2) >> 2;
-                dr[c] = need_clarity ? (uint8_t)avg : color_lut[avg];
-            }
-        }
-    } else {
-        uint32_t step_x = ((uint32_t)src_w << 16) / (uint32_t)dst_w;
-        uint32_t step_y = ((uint32_t)src_h << 16) / (uint32_t)dst_h;
-        int max_sx = src_w - 1;
-        int max_sy = src_h - 1;
-        for (int r = 0; r < dst_h; ++r) {
-            uint32_t fy = (uint32_t)r * step_y;
-            int y0 = (int)(fy >> 16);
-            if (y0 > max_sy) y0 = max_sy;
-            int y1 = (y0 < max_sy) ? (y0 + 1) : max_sy;
-            int wy = (int)((fy >> 8) & 0xFF);
-            int iwy = 256 - wy;
-            const uint8_t *s0 = src_y + (size_t)y0 * (size_t)src_y_stride;
-            const uint8_t *s1 = src_y + (size_t)y1 * (size_t)src_y_stride;
-            uint8_t *dr = scale_out + (size_t)r * (size_t)scale_stride;
-            uint32_t fx = 0;
-            for (int c = 0; c < dst_w; ++c) {
-                int x0 = (int)(fx >> 16);
-                if (x0 > max_sx) x0 = max_sx;
-                int x1 = (x0 < max_sx) ? (x0 + 1) : max_sx;
-                int wx = (int)((fx >> 8) & 0xFF);
-                int iwx = 256 - wx;
-                int v = (s0[x0] * iwx * iwy + s0[x1] * wx * iwy + s1[x0] * iwx * wy + s1[x1] * wx * wy + 32768) >> 16;
-                if (v < 0) v = 0;
-                else if (v > 255) v = 255;
-                dr[c] = need_clarity ? (uint8_t)v : color_lut[v];
-                fx += step_x;
-            }
-        }
-    }
-
-    /* 3) Apply HDR Shadow-Lift + Natural 3-Scale Clarity directly on compact scaled Y buffer */
-    if (need_clarity) {
-        lv_ir_process_nv12(
-            ws, ws->scaled_y, dst_w, NULL, 0,
-            dst_y, dst_y_stride, NULL, 0,
-            dst_w, dst_h, brightness, ir_level, sharpness
-        );
     }
 }
