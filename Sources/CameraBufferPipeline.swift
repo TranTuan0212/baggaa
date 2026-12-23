@@ -97,12 +97,15 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     private var nv12PoolWidth: Int = 0
     private var nv12PoolHeight: Int = 0
     private var nv12PoolFmt: OSType = 0
-    private var focusModeSetting: String = "auto" // auto | near | far | manual | lock
-    private var manualLensPosition: Float = 0.5   // 0.0 (gan nhat) .. 1.0 (xa nhat)
+    private var focusModeSetting: String = "near" // near (0ms hyperfocal mac dinh) | auto | far | manual | lock
+    private var manualLensPosition: Float = 0.45  // 0.0 (gan nhat) .. 1.0 (xa nhat); 0.45 = vung net sau ~22-80cm (0ms)
     private var focusPoint: CGPoint = CGPoint(x: 0.5, y: 0.5)
     private var lockedBaseIso: Float = 0
     private var lockedBaseBrightness: Int = 0
-    private var lastAutoFocusKickUptime: Double = 0
+    private var fastAeIso: Float = 0
+    private var fastAeDurSec: Double = 0
+    private var lastBrightObjectUptime: Double = 0
+    private var isFastAeUpdating: Bool = false
     private var minFrameIntervalSec: Double = 0.0
     private var lastFrameSentUptime: Double = 0
     private var isStandbyPaused = false
@@ -113,7 +116,6 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     private var hasCapturedFirstFrame = false
     private var firstFrameContinuation: CheckedContinuation<Void, Never>?
     private var interruptionObserver: NSObjectProtocol?
-    private var subjectAreaObserver: NSObjectProtocol?
 
     private(set) var usingExternalCamera = false
     private(set) var activeFps: Int = 30
@@ -141,21 +143,10 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         ) { [weak self] _ in
             self?.resumeIfNeededAfterForeground()
         }
-        // Kich xung lay net tuc thi ngay khi vat the moi vao khung (khong cho dung yen 0.5s nhu continuousAutoFocus mac dinh).
-        subjectAreaObserver = NotificationCenter.default.addObserver(
-            forName: .AVCaptureDeviceSubjectAreaDidChange,
-            object: nil,
-            queue: nil
-        ) { [weak self] _ in
-            self?.handleSubjectAreaDidChange()
-        }
     }
 
     deinit {
         if let obs = interruptionObserver {
-            NotificationCenter.default.removeObserver(obs)
-        }
-        if let obs = subjectAreaObserver {
             NotificationCenter.default.removeObserver(obs)
         }
         if let ws = irWorkspace {
@@ -313,6 +304,12 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
             }
         }
 
+        // Khi dang dung Fast Highlight-Guard AE (.custom): cho phep phan hoi thanh Do sang NGAY o frame tiep theo (khong giat ve Apple AE cham).
+        if !isLocked && device.isExposureModeSupported(.custom) {
+            lastBrightObjectUptime = 0
+            return true
+        }
+
         guard device.isExposureModeSupported(.continuousAutoExposure) else {
             return false
         }
@@ -354,6 +351,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         case "near", "far", "manual", "lock": normalizedMode = mode
         default: normalizedMode = "auto"
         }
+        let isExplicitTap = (x != nil && y != nil)
         paramLock.lock()
         focusModeSetting = normalizedMode
         if let pct = positionPercent {
@@ -371,30 +369,11 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
 
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            self.applyFocusLocked(self.currentDevice, mode: targetMode, lensPos: targetPos, point: targetPoint)
+            self.applyFocusLocked(self.currentDevice, mode: targetMode, lensPos: targetPos, point: targetPoint, explicitTap: isExplicitTap)
         }
     }
 
-    private func handleSubjectAreaDidChange() {
-        let now = ProcessInfo.processInfo.systemUptime
-        paramLock.lock()
-        let shouldKick = isRunning && !isStandbyPaused && focusModeSetting != "manual" && focusModeSetting != "lock"
-        let mode = focusModeSetting
-        let pt = focusPoint
-        let elapsed = now - lastAutoFocusKickUptime
-        if shouldKick && elapsed >= 1.5 {
-            lastAutoFocusKickUptime = now
-        }
-        paramLock.unlock()
-        guard shouldKick && elapsed >= 1.5 else { return }
-
-        sessionQueue.async { [weak self] in
-            guard let self, let dev = self.currentDevice else { return }
-            self.kickInstantAutoFocusLocked(dev, point: pt, mode: mode)
-        }
-    }
-
-    private func applyFocusLocked(_ device: AVCaptureDevice?, mode: String, lensPos: Float, point: CGPoint = CGPoint(x: 0.5, y: 0.5)) {
+    private func applyFocusLocked(_ device: AVCaptureDevice?, mode: String, lensPos: Float, point: CGPoint = CGPoint(x: 0.5, y: 0.5), explicitTap: Bool = false) {
         guard let device else { return }
         do {
             try device.lockForConfiguration()
@@ -403,7 +382,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                 device.isSmoothAutoFocusEnabled = false
             }
             if mode == "lock" {
-                // Khoa cung CA Tieu cu (AF Lock) LAN Phoi sang (AE Lock) tai dung muc dang ro -> 0ms tre, luot qua KHONG bi choi trang!
+                // Khoa cung CA Tieu cu (AF Lock) LAN Phoi sang (AE Lock) tai dung muc dang ro -> 0ms tre!
                 device.isSubjectAreaChangeMonitoringEnabled = false
                 if device.isLockingFocusWithCustomLensPositionSupported {
                     device.setFocusModeLocked(lensPosition: AVCaptureDevice.currentLensPosition, completionHandler: nil)
@@ -421,11 +400,22 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                 device.unlockForConfiguration()
                 return
             }
+            if mode == "near" {
+                // Vung net sau co dinh 0ms (Hyperfocal can ~22-80cm): KHONG troi ra tuong, KHONG do CDAF gay khung tay tren cam mod IR 14 Pro Max!
+                device.isSubjectAreaChangeMonitoringEnabled = false
+                if device.isLockingFocusWithCustomLensPositionSupported {
+                    device.setFocusModeLocked(lensPosition: 0.45, completionHandler: nil)
+                } else if device.isAutoFocusRangeRestrictionSupported {
+                    device.autoFocusRangeRestriction = .near
+                    if device.isFocusModeSupported(.continuousAutoFocus) {
+                        device.focusMode = .continuousAutoFocus
+                    }
+                }
+                device.unlockForConfiguration()
+                return
+            }
             if mode == "manual" {
                 device.isSubjectAreaChangeMonitoringEnabled = false
-                if device.isExposureModeSupported(.continuousAutoExposure) && device.exposureMode != .continuousAutoExposure {
-                    device.exposureMode = .continuousAutoExposure
-                }
                 if device.isLockingFocusWithCustomLensPositionSupported {
                     let clamped = max(0.0, min(1.0, lensPos))
                     device.setFocusModeLocked(lensPosition: clamped, completionHandler: nil)
@@ -433,40 +423,21 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                 device.unlockForConfiguration()
                 return
             }
-            device.isSubjectAreaChangeMonitoringEnabled = true
-            if device.isExposureModeSupported(.continuousAutoExposure) && device.exposureMode != .continuousAutoExposure {
-                device.exposureMode = .continuousAutoExposure
-            }
+            // Che do Auto / Xa: dung .continuousAutoFocus thuan (KHONG dong bang 0.35s bang .autoFocus tru khi cham truc tiep len video).
+            device.isSubjectAreaChangeMonitoringEnabled = false
             if device.isAutoFocusRangeRestrictionSupported {
-                switch mode {
-                case "near": device.autoFocusRangeRestriction = .near
-                case "far": device.autoFocusRangeRestriction = .far
-                default: device.autoFocusRangeRestriction = .none
-                }
-            }
-            device.unlockForConfiguration()
-            kickInstantAutoFocusLocked(device, point: point, mode: mode)
-        } catch {}
-    }
-
-    /// Kich xung .autoFocus chu dong ngay tai tam/diem cham (tat smooth AF) de mo-to bat net tuc thi <150ms,
-    /// sau 0.35s tra ve .continuousAutoFocus de tiep tuc bam net.
-    private func kickInstantAutoFocusLocked(_ device: AVCaptureDevice, point: CGPoint, mode: String) {
-        do {
-            try device.lockForConfiguration()
-            if device.isSmoothAutoFocusSupported {
-                device.isSmoothAutoFocusEnabled = false
+                device.autoFocusRangeRestriction = (mode == "far") ? .far : .none
             }
             if device.isFocusPointOfInterestSupported {
                 device.focusPointOfInterest = point
             }
-            if device.isFocusModeSupported(.autoFocus) {
+            if explicitTap && device.isFocusModeSupported(.autoFocus) {
                 device.focusMode = .autoFocus
                 device.unlockForConfiguration()
-                sessionQueue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                sessionQueue.asyncAfter(deadline: .now() + 0.30) { [weak self] in
                     guard let self, let dev = self.currentDevice, dev === device else { return }
                     self.paramLock.lock()
-                    let stillAuto = self.isRunning && !self.isStandbyPaused && self.focusModeSetting == mode && mode != "manual" && mode != "lock"
+                    let stillAuto = self.isRunning && !self.isStandbyPaused && (self.focusModeSetting == "auto" || self.focusModeSetting == "far")
                     self.paramLock.unlock()
                     guard stillAuto, dev.isFocusModeSupported(.continuousAutoFocus) else { return }
                     do {
@@ -475,13 +446,151 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                         dev.unlockForConfiguration()
                     } catch {}
                 }
-            } else if device.isFocusModeSupported(.continuousAutoFocus) {
-                device.focusMode = .continuousAutoFocus
-                device.unlockForConfiguration()
-            } else {
-                device.unlockForConfiguration()
+                return
             }
+            if device.isFocusModeSupported(.continuousAutoFocus) {
+                device.focusMode = .continuousAutoFocus
+            } else if device.isFocusModeSupported(.autoFocus) {
+                device.focusMode = .autoFocus
+            }
+            device.unlockForConfiguration()
         } catch {}
+    }
+
+    /// Do nhanh muc sang p95 (phan vi 95% cua 192 diem vung giua, 0.02ms CPU) de phat hien vat trang IR luot vao khung.
+    private static func measureCenterP95(srcY: UnsafePointer<UInt8>, stride: Int, width: Int, height: Int) -> Int {
+        guard width >= 32, height >= 32 else { return 128 }
+        let x0 = width >> 2
+        let y0 = height >> 2
+        let spanX = max(16, width >> 1)
+        let spanY = max(12, height >> 1)
+        var hist = [Int](repeating: 0, count: 256)
+        var count = 0
+        for gy in 0..<12 {
+            let py = y0 + (gy * spanY) / 12
+            let row = srcY + py * stride
+            for gx in 0..<16 {
+                let px = x0 + (gx * spanX) / 16
+                hist[Int(row[px])] += 1
+                count += 1
+            }
+        }
+        let targetRank = max(1, (count * 95) / 100)
+        var acc = 0
+        for v in 0..<256 {
+            acc += hist[v]
+            if acc >= targetRank { return v }
+        }
+        return 128
+    }
+
+    /// Phoi sang chong choi sieu toc 30-60ms (nhanh gap 10x Apple AE, giu man trap <= 1/120s, khoa tran ISO nen toi & giu 0.65s):
+    /// vat trang IR luot nhanh qua la ro ngay tuc thi ma KHONG can bam nut Khoa!
+    private func stepFastHighlightGuardAE(p95: Int, now: Double, brightnessLevel: Int) {
+        paramLock.lock()
+        if isFastAeUpdating || !isRunning || isStandbyPaused || focusModeSetting == "lock" {
+            paramLock.unlock()
+            return
+        }
+        isFastAeUpdating = true
+        paramLock.unlock()
+
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            defer {
+                self.paramLock.lock()
+                self.isFastAeUpdating = false
+                self.paramLock.unlock()
+            }
+            guard let dev = self.currentDevice, !self.usingExternalCamera, dev.isExposureModeSupported(.custom) else {
+                return
+            }
+
+            let fmt = dev.activeFormat
+            let minIso = fmt.minISO
+            let maxIso = fmt.maxISO
+            guard maxIso > minIso else { return }
+
+            let minDur = fmt.minExposureDuration
+            let fmtMaxDur = fmt.maxExposureDuration
+            let frameMaxDur = dev.activeVideoMaxFrameDuration.isValid ? dev.activeVideoMaxFrameDuration : fmtMaxDur
+            let hardMaxDur = (CMTimeCompare(fmtMaxDur, frameMaxDur) < 0) ? fmtMaxDur : frameMaxDur
+            let minDurSec = max(0.00002, CMTimeGetSeconds(minDur))
+            let hardMaxDurSec = max(minDurSec, CMTimeGetSeconds(hardMaxDur))
+
+            // Man trap toi da 1/120s (8.33ms) de dong bang chuyen dong nhanh; cho phep toi 1/60s neu nguoi dung keo Do sang > +40.
+            let prefDurCapSec = (brightnessLevel > 40) ? (1.0 / 60.0) : (1.0 / 120.0)
+            let maxAllowedDurSec = max(minDurSec, min(hardMaxDurSec, prefDurCapSec))
+
+            // Gioi han tran ISO nen toi (~480, tang toi da ~1400 khi keo Do sang duong) -> khong bao gio vot ISO 2500 gay choi trang!
+            let brightBoost = max(0, brightnessLevel)
+            let baseCapIso: Float = 480.0 + Float(brightBoost) * 9.2
+            let darkIsoCap = max(minIso, min(maxIso, max(minIso * 6.0, baseCapIso)))
+
+            // Muc sang muc tieu cho vung trang IR (184 +- 36 theo thanh Do sang -> luon ro bong xuyen dia, khong chay trang 235).
+            let targetP95 = max(115.0, min(218.0, 184.0 + Double(brightnessLevel) * 0.36))
+
+            var curIso = self.fastAeIso > 0 ? self.fastAeIso : max(minIso, min(darkIsoCap, dev.iso))
+            var curDurSec = self.fastAeDurSec > 0 ? self.fastAeDurSec : max(minDurSec, min(maxAllowedDurSec, CMTimeGetSeconds(dev.exposureDuration)))
+            curIso = max(minIso, min(maxIso, curIso))
+            curDurSec = max(minDurSec, min(maxAllowedDurSec, curDurSec))
+
+            var nextIso = curIso
+            var nextDurSec = curDurSec
+
+            if Double(p95) > targetP95 + 7.0 {
+                // Vat trang vua luot vao -> ha sang CUC NHANH trong 1-2 frame (30-60ms)!
+                self.lastBrightObjectUptime = now
+                let dropMul: Double = (p95 >= 230) ? 0.56 : max(0.62, pow(targetP95 / Double(p95), 0.90))
+                let rawIso = curIso * Float(dropMul)
+                if rawIso < minIso {
+                    nextIso = minIso
+                    nextDurSec = max(minDurSec, curDurSec * Double(rawIso / minIso))
+                } else {
+                    nextIso = rawIso
+                }
+            } else if Double(p95) < targetP95 - 12.0 {
+                // Nen toi: GIU nguyen muc sang 0.65s sau khi vat vua luot qua -> dua qua dua lai 0ms KHONG bi choi!
+                if now - self.lastBrightObjectUptime >= 0.65 {
+                    let liftMul = min(1.14, pow(targetP95 / max(Double(p95), 24.0), 0.35))
+                    if curDurSec < maxAllowedDurSec * 0.96 {
+                        let rawDur = curDurSec * liftMul
+                        if rawDur > maxAllowedDurSec {
+                            nextDurSec = maxAllowedDurSec
+                            nextIso = min(darkIsoCap, curIso * Float(rawDur / maxAllowedDurSec))
+                        } else {
+                            nextDurSec = rawDur
+                        }
+                    } else {
+                        nextIso = min(darkIsoCap, curIso * Float(liftMul))
+                    }
+                }
+            }
+
+            // Giu ISO trong tran darkIsoCap neu dang vuot qua (vd luc moi khoi dong).
+            if nextIso > darkIsoCap {
+                nextIso = darkIsoCap
+            }
+            nextIso = max(minIso, min(maxIso, nextIso))
+            nextDurSec = max(minDurSec, min(maxAllowedDurSec, nextDurSec))
+
+            let isoDiff = abs(nextIso - curIso) / max(curIso, 1.0)
+            let durDiff = abs(nextDurSec - curDurSec) / max(curDurSec, 0.0001)
+            let needInit = (dev.exposureMode != .custom) || (self.fastAeIso <= 0)
+            guard needInit || isoDiff > 0.035 || durDiff > 0.04 else { return }
+
+            var targetDur = CMTimeMakeWithSeconds(nextDurSec, preferredTimescale: 1_000_000)
+            if CMTimeCompare(targetDur, minDur) < 0 { targetDur = minDur }
+            if CMTimeCompare(targetDur, hardMaxDur) > 0 { targetDur = hardMaxDur }
+
+            do {
+                try dev.lockForConfiguration()
+                dev.setExposureModeCustom(duration: targetDur, iso: nextIso, completionHandler: nil)
+                dev.unlockForConfiguration()
+                self.fastAeIso = nextIso
+                self.fastAeDurSec = CMTimeGetSeconds(targetDur)
+            } catch {}
+        }
     }
 
     func setTorch(enabled: Bool) {
@@ -636,6 +745,9 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         let (device, isExt) = discoverCamera(position: position)
         guard let device else { return false }
         usingExternalCamera = isExt
+        fastAeIso = 0
+        fastAeDurSec = 0
+        lastBrightObjectUptime = 0
 
         captureSession.beginConfiguration()
         defer { captureSession.commitConfiguration() }
@@ -1049,8 +1161,11 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         let sensorFps = currentSensorFps
         let curIr = irLevel
         let curSharp = sharpness
+        let curBright = brightness
+        let curFocusMode = focusModeSetting
         // O che do 120fps: dung bo dem chan/le (lay 1 bo 1) ra dung 60.00fps deu nhip ma van giu man trap 1/120s.
         sensorFrameCounter &+= 1
+        let sampleAe = ((sensorFrameCounter & 1) == 0) && (curFocusMode != "lock")
         let dropFor120To60 = (sensorFps > 65) && ((sensorFrameCounter & 1) == 1)
         let shouldDrop = paused || dropFor120To60 || (minInterval > 0 && (now - lastFrameSentUptime < minInterval))
         if !shouldDrop {
@@ -1064,8 +1179,21 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         if shouldDrop { return }
 
         let ts = VideoCapturer.createTimeStampNs()
+        var measuredP95: Int? = nil
         // Zero-Copy fast path (0% CPU) khi Bo loc = 0 va Do net = 0; khi > 0 chay nguyen ban thuat toan v2.3.27 (2-scale Local IR Clarity SoftSign) tren NV12 goc (-O3)!
         if curIr == 0 && curSharp == 0 {
+            if sampleAe && CVPixelBufferIsPlanar(srcBuffer) {
+                CVPixelBufferLockBaseAddress(srcBuffer, .readOnly)
+                if let srcY = CVPixelBufferGetBaseAddressOfPlane(srcBuffer, 0) {
+                    measuredP95 = Self.measureCenterP95(
+                        srcY: srcY.assumingMemoryBound(to: UInt8.self),
+                        stride: CVPixelBufferGetBytesPerRowOfPlane(srcBuffer, 0),
+                        width: CVPixelBufferGetWidth(srcBuffer),
+                        height: CVPixelBufferGetHeight(srcBuffer)
+                    )
+                }
+                CVPixelBufferUnlockBaseAddress(srcBuffer, .readOnly)
+            }
             bufferCapturer.capture(srcBuffer, timeStampNs: ts, rotation: ._0)
         } else if CVPixelBufferIsPlanar(srcBuffer),
                   CVPixelBufferGetPlaneCount(srcBuffer) >= 2,
@@ -1080,10 +1208,15 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                    let srcUV = CVPixelBufferGetBaseAddressOfPlane(srcBuffer, 1),
                    let dstY = CVPixelBufferGetBaseAddressOfPlane(dst, 0),
                    let dstUV = CVPixelBufferGetBaseAddressOfPlane(dst, 1) {
+                    let yPtr = srcY.assumingMemoryBound(to: UInt8.self)
+                    let yStride = CVPixelBufferGetBytesPerRowOfPlane(srcBuffer, 0)
+                    if sampleAe {
+                        measuredP95 = Self.measureCenterP95(srcY: yPtr, stride: yStride, width: w, height: h)
+                    }
                     lv_ir_process_nv12(
                         ws,
-                        srcY.assumingMemoryBound(to: UInt8.self),
-                        Int32(CVPixelBufferGetBytesPerRowOfPlane(srcBuffer, 0)),
+                        yPtr,
+                        Int32(yStride),
                         srcUV.assumingMemoryBound(to: UInt8.self),
                         Int32(CVPixelBufferGetBytesPerRowOfPlane(srcBuffer, 1)),
                         dstY.assumingMemoryBound(to: UInt8.self),
@@ -1106,6 +1239,9 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
             }
         } else {
             bufferCapturer.capture(srcBuffer, timeStampNs: ts, rotation: ._0)
+        }
+        if let p95 = measuredP95 {
+            stepFastHighlightGuardAE(p95: p95, now: now, brightnessLevel: curBright)
         }
         pendingCont?.resume()
     }

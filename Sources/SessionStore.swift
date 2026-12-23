@@ -42,8 +42,8 @@ final class SessionStore: ObservableObject {
     @Published var brightnessLevel: Double = 0
     @Published var filterLevel: Double = 0
     @Published var sharpnessLevel: Double = 0
-    @Published var focusMode: String = "auto"
-    @Published var focusPosition: Double = 50
+    @Published var focusMode: String = "near"
+    @Published var focusPosition: Double = 45
     @Published var targetFps: Int = 30
 
     private var token = ""
