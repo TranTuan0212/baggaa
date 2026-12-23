@@ -93,6 +93,8 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     private var focusModeSetting: String = "auto" // auto | near | far | manual | lock
     private var manualLensPosition: Float = 0.5   // 0.0 (gan nhat) .. 1.0 (xa nhat)
     private var focusPoint: CGPoint = CGPoint(x: 0.5, y: 0.5)
+    private var lockedBaseIso: Float = 0
+    private var lockedBaseBrightness: Int = 0
     private var lastAutoFocusKickUptime: Double = 0
     private var minFrameIntervalSec: Double = 0.0
     private var lastFrameSentUptime: Double = 0
@@ -276,7 +278,31 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     }
 
     private func applyExposureBiasLocked(_ device: AVCaptureDevice?, brightnessLevel: Int) -> Bool {
-        guard let device, !usingExternalCamera, device.isExposureModeSupported(.continuousAutoExposure) else {
+        guard let device, !usingExternalCamera else { return false }
+        paramLock.lock()
+        let isLocked = (focusModeSetting == "lock")
+        let baseIso = lockedBaseIso
+        let baseBright = lockedBaseBrightness
+        paramLock.unlock()
+
+        // Khi dang Khoa Net + Phoi sang (AE Lock): tinh chinh ISO thu cong quanh muc da khoa ma KHONG mo khoa AE!
+        if isLocked && baseIso > 0 && device.isExposureModeSupported(.custom) {
+            let deltaEv = Float(brightnessLevel - baseBright) / 100.0 * 1.5
+            let scaledIso = baseIso * pow(2.0, deltaEv)
+            let minIso = device.activeFormat.minISO
+            let maxIso = device.activeFormat.maxISO
+            let clampedIso = max(minIso, min(maxIso, scaledIso))
+            do {
+                try device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
+                device.setExposureModeCustom(duration: AVCaptureDevice.currentExposureDuration, iso: clampedIso, completionHandler: nil)
+                return true
+            } catch {
+                return false
+            }
+        }
+
+        guard device.isExposureModeSupported(.continuousAutoExposure) else {
             return false
         }
         let minBias = device.minExposureTargetBias
@@ -341,11 +367,11 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         let mode = focusModeSetting
         let pt = focusPoint
         let elapsed = now - lastAutoFocusKickUptime
-        if shouldKick && elapsed >= 0.45 {
+        if shouldKick && elapsed >= 1.5 {
             lastAutoFocusKickUptime = now
         }
         paramLock.unlock()
-        guard shouldKick && elapsed >= 0.45 else { return }
+        guard shouldKick && elapsed >= 1.5 else { return }
 
         sessionQueue.async { [weak self] in
             guard let self, let dev = self.currentDevice else { return }
@@ -362,22 +388,39 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                 device.isSmoothAutoFocusEnabled = false
             }
             if mode == "lock" {
-                // Khoa cung dung vi tri thau kinh hien tai -> 0ms tre, dua vat vao la net san ngay lap tuc!
+                // Khoa cung CA Tieu cu (AF Lock) LAN Phoi sang (AE Lock) tai dung muc dang ro -> 0ms tre, luot qua KHONG bi choi trang!
+                device.isSubjectAreaChangeMonitoringEnabled = false
                 if device.isLockingFocusWithCustomLensPositionSupported {
                     device.setFocusModeLocked(lensPosition: AVCaptureDevice.currentLensPosition, completionHandler: nil)
                 } else if device.isFocusModeSupported(.locked) {
                     device.focusMode = .locked
                 }
+                if device.isExposureModeSupported(.locked) {
+                    let curIso = device.iso
+                    paramLock.lock()
+                    lockedBaseIso = curIso
+                    lockedBaseBrightness = brightness
+                    paramLock.unlock()
+                    device.exposureMode = .locked
+                }
                 device.unlockForConfiguration()
                 return
             }
             if mode == "manual" {
+                device.isSubjectAreaChangeMonitoringEnabled = false
+                if device.isExposureModeSupported(.continuousAutoExposure) && device.exposureMode != .continuousAutoExposure {
+                    device.exposureMode = .continuousAutoExposure
+                }
                 if device.isLockingFocusWithCustomLensPositionSupported {
                     let clamped = max(0.0, min(1.0, lensPos))
                     device.setFocusModeLocked(lensPosition: clamped, completionHandler: nil)
                 }
                 device.unlockForConfiguration()
                 return
+            }
+            device.isSubjectAreaChangeMonitoringEnabled = true
+            if device.isExposureModeSupported(.continuousAutoExposure) && device.exposureMode != .continuousAutoExposure {
+                device.exposureMode = .continuousAutoExposure
             }
             if device.isAutoFocusRangeRestrictionSupported {
                 switch mode {
