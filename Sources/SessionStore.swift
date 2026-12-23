@@ -492,8 +492,8 @@ final class SessionStore: ObservableObject {
 
     private func makeVideoPublishOptions(for fps: Int) -> VideoPublishOptions {
         let outFps = (fps <= 40) ? 30 : 60
-        // 2.0 Mbps @ 60fps / 1.4 Mbps @ 30fps: du bit sac net cho 1280x720, giam ~40% nhiet SRTP/Wi-Fi/4G tren iPhone.
-        let maxBitrate = (outFps <= 30) ? 1_400_000 : 2_000_000
+        // 2.2 Mbps @ 30fps / 2.6 Mbps @ 60fps: giu nguyen dai xam mo ben trong khong bi nen H.264 lam bet, van mat may voi dtx: true.
+        let maxBitrate = (outFps <= 30) ? 2_200_000 : 2_600_000
         return VideoPublishOptions(
             encoding: VideoEncoding(maxBitrate: maxBitrate, maxFps: outFps),
             simulcast: false,

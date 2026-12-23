@@ -499,9 +499,9 @@ void lv_ir_process_nv12(
         }
     }
 
-    /* 3) Two-scale local background estimation */
-    int r_med = (short_side >= 900) ? 3 : 1;
-    int r_big = (short_side >= 900) ? 6 : 4;
+    /* 3) Two-scale local background estimation (giu dung ban kinh lon r_med=3, r_big=6 nhu v2.3.27 cho ca 1280x720!) */
+    int r_med = (short_side >= 600) ? 3 : 1;
+    int r_big = (short_side >= 600) ? 6 : 4;
     lv_separable_box_blur(small_buf, med_buf, tmp_buf, dw, dh, r_med);
     lv_separable_box_blur(small_buf, big_buf, tmp_buf, dw, dh, r_big);
     lv_separable_box_blur(big_buf, small_buf, tmp_buf, dw, dh, r_big);

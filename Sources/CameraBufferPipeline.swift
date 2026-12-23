@@ -711,8 +711,8 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                     paramLock.lock()
                     currentSensorFps = applied
                     paramLock.unlock()
-                    // Khoa tran man trap tu dong <= 1/200s (5ms) ngay trong che do Auto -> dua nhanh qua la thay ro ngay ma KHONG can bam khoa!
-                    let fastTarget = CMTime(value: 1, timescale: 200)
+                    // Khoa tran man trap tu dong <= 1/100s (10ms) trong che do Auto: thu sang gap doi 1/200s (tranh ISP khu nhieu lam bet chi tiet mo) ma van nhanh gap 3.3x 1/30s chong nhoe chuyen dong!
+                    let fastTarget = CMTime(value: 1, timescale: 100)
                     let minExp = bestFmt.minExposureDuration
                     let maxExp = bestFmt.maxExposureDuration
                     var capExp = fastTarget
