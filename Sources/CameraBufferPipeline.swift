@@ -78,8 +78,20 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     private let captureSession = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "com.liveview.stream.camera.session", qos: .userInitiated)
     private let outputQueue = DispatchQueue(label: "com.liveview.stream.camera.output", qos: .userInitiated)
-    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private let ciContext = CIContext(options: [
+        .useSoftwareRenderer: false,
+        .cacheIntermediates: false,
+        .highQualityDownsample: false
+    ])
     private let paramLock = NSLock()
+    // Tai su dung 5 CIFilter co dinh tren outputQueue (tranh cap phat 150 object/giay gay nong may & giat).
+    private let toneFilter = CIFilter(name: "CIToneCurve")
+    private let colorFilter = CIFilter(name: "CIColorControls")
+    private let irCurveFilter = CIFilter(name: "CIToneCurve")
+    private let unsharpFilter = CIFilter(name: "CIUnsharpMask")
+    private let sharpFilter = CIFilter(name: "CISharpenLuminance")
+    private var toneFrameCounter: Int = 0
+    private var cachedTonePercentiles: (CGFloat, CGFloat, CGFloat) = (0.20, 0.50, 0.80)
 
     private var currentDevice: AVCaptureDevice?
     private var currentInput: AVCaptureDeviceInput?
@@ -464,7 +476,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
 
     private func startMotionOrientationTracking() {
         guard motionManager.isAccelerometerAvailable, !motionManager.isAccelerometerActive else { return }
-        motionManager.accelerometerUpdateInterval = 0.5
+        motionManager.accelerometerUpdateInterval = 1.5
         let q = OperationQueue()
         q.maxConcurrentOperationCount = 1
         motionManager.startAccelerometerUpdates(to: q) { [weak self] data, _ in
@@ -698,89 +710,101 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                 var outPb: CVPixelBuffer?
                 if CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &outPb) == kCVReturnSuccess,
                    let dst = outPb {
-                    let ciInput = CIImage(cvPixelBuffer: srcBuffer)
-                    let extent = ciInput.extent
-                    var working: CIImage = ciInput
+                    autoreleasepool {
+                        let ciInput = CIImage(cvPixelBuffer: srcBuffer)
+                        let extent = ciInput.extent
+                        var working: CIImage = ciInput
 
-                    if curSharpness > 0 {
-                        let s = Float(curSharpness) / 100.0
-                        // 1) Auto-Levels toan khung (P5/P50/P95, bo qua nen den <= 8 & dom loa >= 245) + EMA muot:
-                        // Chay TRUOC CIColorControls de giu tron chi tiet, tach trang ra trang / den ra den dong deu du xa hay gan.
-                        let (p5Norm, p50Norm, p95Norm) = computeSmoothedTonePercentiles(srcBuffer)
-                        if let tone = CIFilter(name: "CIToneCurve") {
-                            let blend = CGFloat(s)
-                            let target1: CGFloat = max(0.03, p5Norm * 0.25)
-                            let target2: CGFloat = 0.50
-                            let target3: CGFloat = min(0.97, 1.0 - (1.0 - p95Norm) * 0.25)
-                            tone.setValue(working, forKey: kCIInputImageKey)
-                            tone.setValue(CIVector(x: 0.0, y: 0.0), forKey: "inputPoint0")
-                            tone.setValue(CIVector(x: p5Norm, y: p5Norm + (target1 - p5Norm) * blend), forKey: "inputPoint1")
-                            tone.setValue(CIVector(x: p50Norm, y: p50Norm + (target2 - p50Norm) * blend), forKey: "inputPoint2")
-                            tone.setValue(CIVector(x: p95Norm, y: p95Norm + (target3 - p95Norm) * blend), forKey: "inputPoint3")
-                            tone.setValue(CIVector(x: 1.0, y: 1.0), forKey: "inputPoint4")
-                            if let outImg = tone.outputImage {
+                        if curSharpness > 0 {
+                            let s = Float(curSharpness) / 100.0
+                            // 1) Auto-Levels toan khung (P5/P50/P95, bo qua nen den <= 8 & dom loa >= 245) + EMA muot:
+                            // Quet 10 lan/giay (moi 3 frame) de giam 3x tai CPU ma ket qua EMA giong het 100%.
+                            if toneFrameCounter % 3 == 0 || emaP5 < 0 {
+                                cachedTonePercentiles = computeSmoothedTonePercentiles(srcBuffer)
+                            }
+                            toneFrameCounter &+= 1
+                            let (p5Norm, p50Norm, p95Norm) = cachedTonePercentiles
+                            if let tone = toneFilter {
+                                let blend = CGFloat(s)
+                                let target1: CGFloat = max(0.03, p5Norm * 0.25)
+                                let target2: CGFloat = 0.50
+                                let target3: CGFloat = min(0.97, 1.0 - (1.0 - p95Norm) * 0.25)
+                                tone.setValue(working, forKey: kCIInputImageKey)
+                                tone.setValue(CIVector(x: 0.0, y: 0.0), forKey: "inputPoint0")
+                                tone.setValue(CIVector(x: p5Norm, y: p5Norm + (target1 - p5Norm) * blend), forKey: "inputPoint1")
+                                tone.setValue(CIVector(x: p50Norm, y: p50Norm + (target2 - p50Norm) * blend), forKey: "inputPoint2")
+                                tone.setValue(CIVector(x: p95Norm, y: p95Norm + (target3 - p95Norm) * blend), forKey: "inputPoint3")
+                                tone.setValue(CIVector(x: 1.0, y: 1.0), forKey: "inputPoint4")
+                                if let outImg = tone.outputImage {
+                                    working = outImg
+                                }
+                            }
+                        }
+
+                        if curBrightness != 0 || curIr != 0,
+                           let cf = colorFilter {
+                            let normBright = Float(curBrightness) / 250.0
+                            // Chi giu khong mau & chinh sang o CIColorControls (KHONG nhan contrast tuyen tinh gay den kit vung xa).
+                            let normContrast: Float = (curIr > 0 && curIr < 25) ? Float(0.5 + Double(curIr) / 50.0) : 1.0
+                            let normSat: Float = curIr > 0 ? 0.0 : 1.0
+                            cf.setValue(working, forKey: kCIInputImageKey)
+                            cf.setValue(normBright, forKey: kCIInputBrightnessKey)
+                            cf.setValue(normContrast, forKey: kCIInputContrastKey)
+                            cf.setValue(normSat, forKey: kCIInputSaturationKey)
+                            if let outImg = cf.outputImage {
                                 working = outImg
                             }
                         }
-                    }
 
-                    if curBrightness != 0 || curIr != 0,
-                       let colorFilter = CIFilter(name: "CIColorControls") {
-                        let normBright = Float(curBrightness) / 250.0
-                        // Chi giu khong mau & chinh sang o CIColorControls (KHONG nhan contrast tuyen tinh gay den kit vung xa).
-                        let normContrast: Float = (curIr > 0 && curIr < 25) ? Float(0.5 + Double(curIr) / 50.0) : 1.0
-                        let normSat: Float = curIr > 0 ? 0.0 : 1.0
-                        colorFilter.setValue(working, forKey: kCIInputImageKey)
-                        colorFilter.setValue(normBright, forKey: kCIInputBrightnessKey)
-                        colorFilter.setValue(normContrast, forKey: kCIInputContrastKey)
-                        colorFilter.setValue(normSat, forKey: kCIInputSaturationKey)
-                        if let outImg = colorFilter.outputImage {
-                            working = outImg
-                        }
-                    }
-
-                    // Dual-band IR curve (Shadow-Lift + Highlight Separation): keo Loc len 70-85% van thay ro vung toi o xa,
-                    // dong thoi keo gian manh vung sang 0.50..0.75 de tach bach cac hinh tron nhat o gan.
-                    if curIr >= 25, let irCurve = CIFilter(name: "CIToneCurve") {
-                        let irT = CGFloat(min(100, max(0, curIr))) / 100.0
-                        irCurve.setValue(working, forKey: kCIInputImageKey)
-                        irCurve.setValue(CIVector(x: 0.0, y: 0.0), forKey: "inputPoint0")
-                        irCurve.setValue(CIVector(x: 0.25, y: 0.25 - 0.03 * irT), forKey: "inputPoint1")
-                        irCurve.setValue(CIVector(x: 0.50, y: 0.50 - 0.07 * irT), forKey: "inputPoint2")
-                        irCurve.setValue(CIVector(x: 0.75, y: 0.75 + 0.13 * irT), forKey: "inputPoint3")
-                        irCurve.setValue(CIVector(x: 1.0, y: 1.0), forKey: "inputPoint4")
-                        if let outImg = irCurve.outputImage {
-                            working = outImg
-                        }
-                    }
-
-                    if curSharpness > 0 {
-                        let s = Float(curSharpness) / 100.0
-                        // 2) Tach tuong phan cuc bo cho hinh tron vien mo (trang -> trang ro, den -> den ro) bang GPU Metal:
-                        //    - CIUnsharpMask ban kinh 14px khop kich thuoc cham tron tren 1440x1080 (day trang len trang, den xuong den ma khong loang nen).
-                        //    - CISharpenLuminance om sac vien mo quanh cham tron.
-                        if let unsharp = CIFilter(name: "CIUnsharpMask") {
-                            unsharp.setValue(working.clampedToExtent(), forKey: kCIInputImageKey)
-                            unsharp.setValue(14.0 as Float, forKey: kCIInputRadiusKey)
-                            unsharp.setValue(s * 0.95, forKey: kCIInputIntensityKey)
-                            if let outImg = unsharp.outputImage {
-                                working = outImg.cropped(to: extent)
-                            }
-                        }
-                        if let sharpFilter = CIFilter(name: "CISharpenLuminance") {
-                            let sharpVal = s * 1.5
-                            let radiusVal = Float(1.8 + Double(s) * 0.6)
-                            sharpFilter.setValue(working, forKey: kCIInputImageKey)
-                            sharpFilter.setValue(sharpVal, forKey: kCIInputSharpnessKey)
-                            sharpFilter.setValue(radiusVal, forKey: kCIInputRadiusKey)
-                            if let outImg = sharpFilter.outputImage {
+                        // Dual-band IR curve (Shadow-Lift + Highlight Separation): keo Loc len 70-85% van thay ro vung toi o xa,
+                        // dong thoi keo gian manh vung sang 0.50..0.75 de tach bach cac hinh tron nhat o gan.
+                        if curIr >= 25, let irCurve = irCurveFilter {
+                            let irT = CGFloat(min(100, max(0, curIr))) / 100.0
+                            irCurve.setValue(working, forKey: kCIInputImageKey)
+                            irCurve.setValue(CIVector(x: 0.0, y: 0.0), forKey: "inputPoint0")
+                            irCurve.setValue(CIVector(x: 0.25, y: 0.25 - 0.03 * irT), forKey: "inputPoint1")
+                            irCurve.setValue(CIVector(x: 0.50, y: 0.50 - 0.07 * irT), forKey: "inputPoint2")
+                            irCurve.setValue(CIVector(x: 0.75, y: 0.75 + 0.13 * irT), forKey: "inputPoint3")
+                            irCurve.setValue(CIVector(x: 1.0, y: 1.0), forKey: "inputPoint4")
+                            if let outImg = irCurve.outputImage {
                                 working = outImg
                             }
                         }
-                        working = working.cropped(to: extent)
-                    }
 
-                    ciContext.render(working, to: dst)
+                        if curSharpness > 0 {
+                            let s = Float(curSharpness) / 100.0
+                            // 2) Tach tuong phan cuc bo cho hinh tron vien mo (trang -> trang ro, den -> den ro) bang GPU Metal:
+                            //    - CIUnsharpMask ban kinh 14px khop kich thuoc cham tron tren 1440x1080 (day trang len trang, den xuong den ma khong loang nen).
+                            //    - CISharpenLuminance om sac vien mo quanh cham tron.
+                            if let unsharp = unsharpFilter {
+                                unsharp.setValue(working.clampedToExtent(), forKey: kCIInputImageKey)
+                                unsharp.setValue(14.0 as Float, forKey: kCIInputRadiusKey)
+                                unsharp.setValue(s * 0.95, forKey: kCIInputIntensityKey)
+                                if let outImg = unsharp.outputImage {
+                                    working = outImg.cropped(to: extent)
+                                }
+                            }
+                            if let sf = sharpFilter {
+                                let sharpVal = s * 1.5
+                                let radiusVal = Float(1.8 + Double(s) * 0.6)
+                                sf.setValue(working, forKey: kCIInputImageKey)
+                                sf.setValue(sharpVal, forKey: kCIInputSharpnessKey)
+                                sf.setValue(radiusVal, forKey: kCIInputRadiusKey)
+                                if let outImg = sf.outputImage {
+                                    working = outImg
+                                }
+                            }
+                            working = working.cropped(to: extent)
+                        }
+
+                        ciContext.render(working, to: dst)
+                        // Giai phong tham chieu CIImage/CVPixelBuffer ngay lap tuc tren cac filter tai su dung.
+                        toneFilter?.setValue(nil, forKey: kCIInputImageKey)
+                        colorFilter?.setValue(nil, forKey: kCIInputImageKey)
+                        irCurveFilter?.setValue(nil, forKey: kCIInputImageKey)
+                        unsharpFilter?.setValue(nil, forKey: kCIInputImageKey)
+                        sharpFilter?.setValue(nil, forKey: kCIInputImageKey)
+                    }
                     bufferCapturer.capture(dst, timeStampNs: ts, rotation: ._0)
                 } else {
                     bufferCapturer.capture(srcBuffer, timeStampNs: ts, rotation: ._0)
