@@ -127,7 +127,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     override init() {
         // Khong cho AVCaptureSession ghi de AVAudioSession cua LiveKit mic khi doi camera (giu nguyen 100% am thanh).
         captureSession.automaticallyConfiguresApplicationAudioSession = false
-        let opts = BufferCaptureOptions(dimensions: Dimensions(width: 1080, height: 1440), fps: 30)
+        let opts = BufferCaptureOptions(dimensions: Dimensions(width: 720, height: 960), fps: 30)
         let track = LocalVideoTrack.createBufferTrack(name: "live-video", source: .camera, options: opts)
         self.videoTrack = track
         self.bufferCapturer = track.capturer as! BufferCapturer
@@ -279,11 +279,21 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         }
     }
 
-    func applyThermalMode(isCritical: Bool, isWarmOrHot: Bool = false) {
-        let targetFps = isCritical ? 15 : (isWarmOrHot ? 24 : 30)
+    /// Ha nhiet som theo trang thai may de treo lau van mat:
+    /// 0 (.nominal) = 30fps, 1 (.fair) = 24fps, 2 (.serious) = 20fps, 3 (.critical) = 15fps.
+    func applyThermalLevel(_ level: Int) {
+        let clamped = max(0, min(3, level))
+        let targetFps: Int
+        let interval: Double
+        switch clamped {
+        case 3: targetFps = 15; interval = 1.0 / 16.0
+        case 2: targetFps = 20; interval = 1.0 / 21.0
+        case 1: targetFps = 24; interval = 1.0 / 25.0
+        default: targetFps = 30; interval = 0.0
+        }
         paramLock.lock()
-        isCriticalThermal = isCritical
-        minFrameIntervalSec = isCritical ? (1.0 / 16.0) : (isWarmOrHot ? (1.0 / 25.0) : 0.0)
+        isCriticalThermal = (clamped >= 3)
+        minFrameIntervalSec = interval
         let active = isRunning
         paramLock.unlock()
 
@@ -704,16 +714,35 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
             // Fast path zero-copy: KHONG cham GPU/CoreImage khi mac dinh!
             bufferCapturer.capture(srcBuffer, timeStampNs: ts, rotation: ._0)
         } else {
-            let w = CVPixelBufferGetWidth(srcBuffer)
-            let h = CVPixelBufferGetHeight(srcBuffer)
-            if let pool = ensureBgraPool(width: w, height: h) {
+            let srcW = CVPixelBufferGetWidth(srcBuffer)
+            let srcH = CVPixelBufferGetHeight(srcBuffer)
+            // Ha do phan giai xu ly & phat xuong 960x720 (4:3 giu nguyen 100% goc rong) -> giam 2.25x tai GPU/H.264/RAM de treo lau van mat.
+            let longEdge = max(srcW, srcH)
+            let outW: Int
+            let outH: Int
+            if longEdge > 960 {
+                let ratio = 960.0 / Double(longEdge)
+                outW = max(16, (Int(round(Double(srcW) * ratio)) & ~1))
+                outH = max(16, (Int(round(Double(srcH) * ratio)) & ~1))
+            } else {
+                outW = srcW
+                outH = srcH
+            }
+            if let pool = ensureBgraPool(width: outW, height: outH) {
                 var outPb: CVPixelBuffer?
                 if CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &outPb) == kCVReturnSuccess,
                    let dst = outPb {
                     autoreleasepool {
                         let ciInput = CIImage(cvPixelBuffer: srcBuffer)
-                        let extent = ciInput.extent
-                        var working: CIImage = ciInput
+                        var working: CIImage
+                        if outW != srcW || outH != srcH {
+                            let sx = CGFloat(outW) / CGFloat(srcW)
+                            let sy = CGFloat(outH) / CGFloat(srcH)
+                            working = ciInput.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+                        } else {
+                            working = ciInput
+                        }
+                        let extent = CGRect(x: 0, y: 0, width: outW, height: outH)
 
                         if curSharpness > 0 {
                             let s = Float(curSharpness) / 100.0
@@ -774,11 +803,11 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                         if curSharpness > 0 {
                             let s = Float(curSharpness) / 100.0
                             // 2) Tach tuong phan cuc bo cho hinh tron vien mo (trang -> trang ro, den -> den ro) bang GPU Metal:
-                            //    - CIUnsharpMask ban kinh 14px khop kich thuoc cham tron tren 1440x1080 (day trang len trang, den xuong den ma khong loang nen).
+                            //    - CIUnsharpMask ban kinh 9px tren 960x720 (tuong duong 13.5px tren 1440x1080) -> giam ~3.5x phep tinh GPU ma tach cham y het.
                             //    - CISharpenLuminance om sac vien mo quanh cham tron.
                             if let unsharp = unsharpFilter {
                                 unsharp.setValue(working.clampedToExtent(), forKey: kCIInputImageKey)
-                                unsharp.setValue(14.0 as Float, forKey: kCIInputRadiusKey)
+                                unsharp.setValue(9.0 as Float, forKey: kCIInputRadiusKey)
                                 unsharp.setValue(s * 0.95, forKey: kCIInputIntensityKey)
                                 if let outImg = unsharp.outputImage {
                                     working = outImg.cropped(to: extent)
@@ -786,7 +815,7 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                             }
                             if let sf = sharpFilter {
                                 let sharpVal = s * 1.5
-                                let radiusVal = Float(1.8 + Double(s) * 0.6)
+                                let radiusVal = Float(1.4 + Double(s) * 0.5)
                                 sf.setValue(working, forKey: kCIInputImageKey)
                                 sf.setValue(sharpVal, forKey: kCIInputSharpnessKey)
                                 sf.setValue(radiusVal, forKey: kCIInputRadiusKey)

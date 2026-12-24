@@ -119,31 +119,37 @@ final class SessionStore: ObservableObject {
     func updateDeviceTelemetry() {
         let lvl = UIDevice.current.batteryLevel
         batteryPercent = lvl >= 0 ? Int(round(lvl * 100)) : -1
+        let thermalLevel: Int
         switch ProcessInfo.processInfo.thermalState {
         case .nominal:
             thermalLabel = "Mát"
             thermalIsWarn = false
             thermalIsCritical = false
+            thermalLevel = 0
         case .fair:
             thermalLabel = "Ấm nhẹ"
             thermalIsWarn = false
             thermalIsCritical = false
+            thermalLevel = 1
         case .serious:
             thermalLabel = "Đang nóng"
             thermalIsWarn = true
             thermalIsCritical = false
+            thermalLevel = 2
         case .critical:
             thermalLabel = "Quá nhiệt"
             thermalIsWarn = true
             thermalIsCritical = true
+            thermalLevel = 3
         @unknown default:
             thermalLabel = "Ổn định"
             thermalIsWarn = false
             thermalIsCritical = false
+            thermalLevel = 0
         }
-        // Ha nhiet som de may KHONG bao gio nong giat: mat = 30fps, nong (.serious) = 24fps, qua nhiet (.critical) = 15fps.
+        // Ha nhiet som ngay tu .fair de treo lau van mat: 30 -> 24 -> 20 -> 15fps.
         if role == "publisher" && running {
-            cameraPipeline?.applyThermalMode(isCritical: thermalIsCritical, isWarmOrHot: thermalIsWarn)
+            cameraPipeline?.applyThermalLevel(thermalLevel)
         }
     }
 
@@ -506,9 +512,9 @@ final class SessionStore: ObservableObject {
 
             let liveRoom = Room(delegate: self)
             room = liveRoom
-            // 1 luong don H.264 @ 30fps (2.4 Mbps) + maintainResolution: giu sac net tuyet doi (khong tu ha do phan giai gay nhoe) ma van mat may.
+            // 1 luong don H.264 @ 30fps (1.6 Mbps cho 960x720 4:3) + maintainResolution: mat do bit/pixel cao, mat may & muot tren TCP.
             let videoPublishOpts = VideoPublishOptions(
-                encoding: VideoEncoding(maxBitrate: 2_400_000, maxFps: 30),
+                encoding: VideoEncoding(maxBitrate: 1_600_000, maxFps: 30),
                 simulcast: false,
                 preferredCodec: .h264,
                 degradationPreference: .maintainResolution
@@ -545,6 +551,7 @@ final class SessionStore: ObservableObject {
             )
             running = true
             standbyPaused = false
+            updateDeviceTelemetry()
             let fpsTag = "\(pipeline.activeDimensionsText) · \(pipeline.activeFps)fps"
             statusText = usingExternalCamera ? "Đang phát trực tiếp (Camera ngoài · \(fpsTag)) · Âm thanh BẬT" : "Đang phát trực tiếp (\(fpsTag)) · Âm thanh BẬT"
             startPublisherHeartbeat(intervalMs: claim.heartbeatIntervalMs ?? 5000)
