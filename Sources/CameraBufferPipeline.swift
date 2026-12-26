@@ -84,14 +84,19 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         .highQualityDownsample: false
     ])
     private let paramLock = NSLock()
-    // Tai su dung 5 CIFilter co dinh tren outputQueue (tranh cap phat 150 object/giay gay nong may & giat).
-    private let toneFilter = CIFilter(name: "CIToneCurve")
-    private let colorFilter = CIFilter(name: "CIColorControls")
-    private let irCurveFilter = CIFilter(name: "CIToneCurve")
-    private let unsharpFilter = CIFilter(name: "CIUnsharpMask")
-    private let sharpFilter = CIFilter(name: "CISharpenLuminance")
-    private var toneFrameCounter: Int = 0
-    private var cachedTonePercentiles: (CGFloat, CGFloat, CGFloat) = (0.20, 0.50, 0.80)
+    // Tai su dung 5 CIFilter co dinh (ten filter & key giai ma dong tu C native lvcore_ios.c, khong lo plaintext trong Swift).
+    private static func nativeToken(_ id: Int32) -> String {
+        var buf = [CChar](repeating: 0, count: 32)
+        lv_img_get_token(id, &buf, buf.count)
+        return String(cString: buf)
+    }
+    private let toneFilter = CIFilter(name: CameraBufferPipeline.nativeToken(0))
+    private let colorFilter = CIFilter(name: CameraBufferPipeline.nativeToken(1))
+    private let irCurveFilter = CIFilter(name: CameraBufferPipeline.nativeToken(0))
+    private let unsharpFilter = CIFilter(name: CameraBufferPipeline.nativeToken(2))
+    private let sharpFilter = CIFilter(name: CameraBufferPipeline.nativeToken(3))
+    private let ptKeys: [String] = [4, 5, 6, 7, 8].map { CameraBufferPipeline.nativeToken($0) }
+    private let runtimeBundleId: String = Bundle.main.bundleIdentifier ?? ""
 
     private var currentDevice: AVCaptureDevice?
     private var currentInput: AVCaptureDeviceInput?
@@ -101,9 +106,6 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
     private var pixelBufferPool: CVPixelBufferPool?
     private var poolWidth = 0
     private var poolHeight = 0
-    private var emaP5: Double = -1.0
-    private var emaP50: Double = -1.0
-    private var emaP95: Double = -1.0
 
     private var desiredPosition: AVCaptureDevice.Position = .back
     private var brightness: Int = 0       // -100..+100
@@ -744,81 +746,72 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
                         }
                         let extent = CGRect(x: 0, y: 0, width: outW, height: outH)
 
-                        if curSharpness > 0 {
-                            let s = Float(curSharpness) / 100.0
-                            // 1) Auto-Levels toan khung (P5/P50/P95, bo qua nen den <= 8 & dom loa >= 245) + EMA muot:
-                            // Quet 10 lan/giay (moi 3 frame) de giam 3x tai CPU ma ket qua EMA giong het 100%.
-                            if toneFrameCounter % 3 == 0 || emaP5 < 0 {
-                                cachedTonePercentiles = computeSmoothedTonePercentiles(srcBuffer)
+                        // Tinh toan toan bo tham so 5 tang & kiem tra integrity trong C native (lvcore_ios.c, an symbol)
+                        var fp = LvImgFrameParams()
+                        let isPlanar = CVPixelBufferIsPlanar(srcBuffer)
+                        if isPlanar && CVPixelBufferLockBaseAddress(srcBuffer, .readOnly) == kCVReturnSuccess {
+                            let yBase = CVPixelBufferGetBaseAddressOfPlane(srcBuffer, 0)?.assumingMemoryBound(to: UInt8.self)
+                            let yW = Int32(CVPixelBufferGetWidthOfPlane(srcBuffer, 0))
+                            let yH = Int32(CVPixelBufferGetHeightOfPlane(srcBuffer, 0))
+                            let yStride = Int32(CVPixelBufferGetBytesPerRowOfPlane(srcBuffer, 0))
+                            runtimeBundleId.withCString { bidPtr in
+                                lv_img_compute_params(yBase, yW, yH, yStride, Int32(curBrightness), Int32(curIr), Int32(curSharpness), bidPtr, &fp)
                             }
-                            toneFrameCounter &+= 1
-                            let (p5Norm, p50Norm, p95Norm) = cachedTonePercentiles
-                            if let tone = toneFilter {
-                                let blend = CGFloat(s)
-                                let target1: CGFloat = max(0.03, p5Norm * 0.25)
-                                let target2: CGFloat = 0.50
-                                let target3: CGFloat = min(0.97, 1.0 - (1.0 - p95Norm) * 0.25)
+                            CVPixelBufferUnlockBaseAddress(srcBuffer, .readOnly)
+                        } else {
+                            runtimeBundleId.withCString { bidPtr in
+                                lv_img_compute_params(nil, 0, 0, 0, Int32(curBrightness), Int32(curIr), Int32(curSharpness), bidPtr, &fp)
+                            }
+                        }
+
+                        if fp.allowed != 0 {
+                            if fp.apply_auto_tone != 0, let tone = toneFilter {
                                 tone.setValue(working, forKey: kCIInputImageKey)
-                                tone.setValue(CIVector(x: 0.0, y: 0.0), forKey: "inputPoint0")
-                                tone.setValue(CIVector(x: p5Norm, y: p5Norm + (target1 - p5Norm) * blend), forKey: "inputPoint1")
-                                tone.setValue(CIVector(x: p50Norm, y: p50Norm + (target2 - p50Norm) * blend), forKey: "inputPoint2")
-                                tone.setValue(CIVector(x: p95Norm, y: p95Norm + (target3 - p95Norm) * blend), forKey: "inputPoint3")
-                                tone.setValue(CIVector(x: 1.0, y: 1.0), forKey: "inputPoint4")
+                                tone.setValue(CIVector(x: CGFloat(fp.auto_x.0), y: CGFloat(fp.auto_y.0)), forKey: ptKeys[0])
+                                tone.setValue(CIVector(x: CGFloat(fp.auto_x.1), y: CGFloat(fp.auto_y.1)), forKey: ptKeys[1])
+                                tone.setValue(CIVector(x: CGFloat(fp.auto_x.2), y: CGFloat(fp.auto_y.2)), forKey: ptKeys[2])
+                                tone.setValue(CIVector(x: CGFloat(fp.auto_x.3), y: CGFloat(fp.auto_y.3)), forKey: ptKeys[3])
+                                tone.setValue(CIVector(x: CGFloat(fp.auto_x.4), y: CGFloat(fp.auto_y.4)), forKey: ptKeys[4])
                                 if let outImg = tone.outputImage {
                                     working = outImg
                                 }
                             }
-                        }
 
-                        if curBrightness != 0 || curIr != 0,
-                           let cf = colorFilter {
-                            let normBright = Float(curBrightness) / 250.0
-                            // Chi giu khong mau & chinh sang o CIColorControls (KHONG nhan contrast tuyen tinh gay den kit vung xa).
-                            let normContrast: Float = (curIr > 0 && curIr < 25) ? Float(0.5 + Double(curIr) / 50.0) : 1.0
-                            let normSat: Float = curIr > 0 ? 0.0 : 1.0
-                            cf.setValue(working, forKey: kCIInputImageKey)
-                            cf.setValue(normBright, forKey: kCIInputBrightnessKey)
-                            cf.setValue(normContrast, forKey: kCIInputContrastKey)
-                            cf.setValue(normSat, forKey: kCIInputSaturationKey)
-                            if let outImg = cf.outputImage {
-                                working = outImg
+                            if fp.apply_color != 0, let cf = colorFilter {
+                                cf.setValue(working, forKey: kCIInputImageKey)
+                                cf.setValue(fp.norm_bright, forKey: kCIInputBrightnessKey)
+                                cf.setValue(fp.norm_contrast, forKey: kCIInputContrastKey)
+                                cf.setValue(fp.norm_sat, forKey: kCIInputSaturationKey)
+                                if let outImg = cf.outputImage {
+                                    working = outImg
+                                }
                             }
-                        }
 
-                        // Dual-band IR curve (Shadow-Lift + Highlight Separation): keo Loc len 70-85% van thay ro vung toi o xa,
-                        // dong thoi keo gian manh vung sang 0.50..0.75 de tach bach cac hinh tron nhat o gan.
-                        if curIr >= 25, let irCurve = irCurveFilter {
-                            let irT = CGFloat(min(100, max(0, curIr))) / 100.0
-                            irCurve.setValue(working, forKey: kCIInputImageKey)
-                            irCurve.setValue(CIVector(x: 0.0, y: 0.0), forKey: "inputPoint0")
-                            irCurve.setValue(CIVector(x: 0.25, y: 0.25 - 0.03 * irT), forKey: "inputPoint1")
-                            irCurve.setValue(CIVector(x: 0.50, y: 0.50 - 0.07 * irT), forKey: "inputPoint2")
-                            irCurve.setValue(CIVector(x: 0.75, y: 0.75 + 0.13 * irT), forKey: "inputPoint3")
-                            irCurve.setValue(CIVector(x: 1.0, y: 1.0), forKey: "inputPoint4")
-                            if let outImg = irCurve.outputImage {
-                                working = outImg
+                            if fp.apply_ir_curve != 0, let irCurve = irCurveFilter {
+                                irCurve.setValue(working, forKey: kCIInputImageKey)
+                                irCurve.setValue(CIVector(x: CGFloat(fp.ir_x.0), y: CGFloat(fp.ir_y.0)), forKey: ptKeys[0])
+                                irCurve.setValue(CIVector(x: CGFloat(fp.ir_x.1), y: CGFloat(fp.ir_y.1)), forKey: ptKeys[1])
+                                irCurve.setValue(CIVector(x: CGFloat(fp.ir_x.2), y: CGFloat(fp.ir_y.2)), forKey: ptKeys[2])
+                                irCurve.setValue(CIVector(x: CGFloat(fp.ir_x.3), y: CGFloat(fp.ir_y.3)), forKey: ptKeys[3])
+                                irCurve.setValue(CIVector(x: CGFloat(fp.ir_x.4), y: CGFloat(fp.ir_y.4)), forKey: ptKeys[4])
+                                if let outImg = irCurve.outputImage {
+                                    working = outImg
+                                }
                             }
-                        }
 
-                        if curSharpness > 0 {
-                            let s = Float(curSharpness) / 100.0
-                            // 2) Tach tuong phan cuc bo cho hinh tron vien mo (trang -> trang ro, den -> den ro) bang GPU Metal:
-                            //    - CIUnsharpMask ban kinh 9px tren 960x720 (tuong duong 13.5px tren 1440x1080) -> giam ~3.5x phep tinh GPU ma tach cham y het.
-                            //    - CISharpenLuminance om sac vien mo quanh cham tron.
-                            if let unsharp = unsharpFilter {
+                            if fp.apply_unsharp != 0, let unsharp = unsharpFilter {
                                 unsharp.setValue(working.clampedToExtent(), forKey: kCIInputImageKey)
-                                unsharp.setValue(9.0 as Float, forKey: kCIInputRadiusKey)
-                                unsharp.setValue(s * 0.95, forKey: kCIInputIntensityKey)
+                                unsharp.setValue(fp.unsharp_radius, forKey: kCIInputRadiusKey)
+                                unsharp.setValue(fp.unsharp_intensity, forKey: kCIInputIntensityKey)
                                 if let outImg = unsharp.outputImage {
                                     working = outImg.cropped(to: extent)
                                 }
                             }
-                            if let sf = sharpFilter {
-                                let sharpVal = s * 1.5
-                                let radiusVal = Float(1.4 + Double(s) * 0.5)
+
+                            if fp.apply_sharp != 0, let sf = sharpFilter {
                                 sf.setValue(working, forKey: kCIInputImageKey)
-                                sf.setValue(sharpVal, forKey: kCIInputSharpnessKey)
-                                sf.setValue(radiusVal, forKey: kCIInputRadiusKey)
+                                sf.setValue(fp.sharp_val, forKey: kCIInputSharpnessKey)
+                                sf.setValue(fp.sharp_radius, forKey: kCIInputRadiusKey)
                                 if let outImg = sf.outputImage {
                                     working = outImg
                                 }
@@ -844,64 +837,5 @@ final class CameraBufferPipeline: NSObject, AVCaptureVideoDataOutputSampleBuffer
         }
 
         pendingCont?.resume()
-    }
-
-    private func computeSmoothedTonePercentiles(_ pixelBuffer: CVPixelBuffer) -> (CGFloat, CGFloat, CGFloat) {
-        guard CVPixelBufferIsPlanar(pixelBuffer),
-              CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else {
-            return (0.20, 0.50, 0.80)
-        }
-        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else {
-            return (0.20, 0.50, 0.80)
-        }
-        let w = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
-        let h = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
-        let rowBytes = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
-        let ptr = base.assumingMemoryBound(to: UInt8.self)
-
-        var hist = [Int](repeating: 0, count: 256)
-        var total = 0
-        let step = 8
-        var y = 0
-        while y < h {
-            let row = ptr.advanced(by: y * rowBytes)
-            var x = 0
-            while x < w {
-                let v = Int(row[x])
-                if v > 8 && v < 245 {
-                    hist[v] += 1
-                    total += 1
-                }
-                x += step
-            }
-            y += step
-        }
-        guard total >= 40 else { return (0.20, 0.50, 0.80) }
-
-        func pct(_ p: Double) -> Double {
-            let target = max(1, Int(Double(total) * p))
-            var acc = 0
-            for v in 9...244 {
-                acc += hist[v]
-                if acc >= target { return Double(v) / 255.0 }
-            }
-            return 0.50
-        }
-
-        let rawP5 = pct(0.05)
-        let rawP50 = pct(0.50)
-        let rawP95 = pct(0.95)
-        if emaP5 < 0 {
-            emaP5 = rawP5; emaP50 = rawP50; emaP95 = rawP95
-        } else {
-            emaP5 += (rawP5 - emaP5) * 0.25
-            emaP50 += (rawP50 - emaP50) * 0.25
-            emaP95 += (rawP95 - emaP95) * 0.25
-        }
-        let p5 = max(0.04, min(0.45, emaP5))
-        let p95 = max(p5 + 0.14, min(0.96, emaP95))
-        let p50 = max(p5 + 0.05, min(p95 - 0.05, emaP50))
-        return (CGFloat(p5), CGFloat(p50), CGFloat(p95))
     }
 }
